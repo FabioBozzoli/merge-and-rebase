@@ -1,0 +1,2 @@
+#srun -Q -w $(uname -n) --partition=all_serial --account=tesi_bcalderara --gres=gpu:1 --mem=16G --time 02:00:00 --pty bash
+srun --partition=all_usr_prod --account=tesi_bcalderara --gres=gpu:1 --mem=16G --time 00:20:00 --pty /bin/bash

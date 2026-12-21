@@ -45,8 +45,9 @@ Everything lives in one file: `src/merge_and_rebase/rebase/methods/steer.py` (sa
 | `few_shot` | — | int | Shots per class. Exactly one of `few_shot` / `total_support_examples` must be set. |
 | `total_support_examples` | — | int | Fixed-size random support set instead of per-class few-shot. |
 | `stage1_lambda` | `1.0` | float | Stage 1 ridge regularization. |
+| `stage1_regularization_mode` | `"transported"` | `"transported"` \| `"standard"` | Stage 1 penalty. `"transported"` preserves the original `lambda * \|\|R D_A\|\|_F^2`. `"standard"` uses matrix ridge `lambda * \|\|R\|\|_F^2`. |
 | `stage1_energy_threshold` | `0.99` | `(0, 1]` | Stage 1 inverts the support-set delta with a truncated pseudo-inverse: it keeps the smallest number of leading singular values whose **sum** reaches this fraction of the sum of all (non-zero) singular values, so the rank adapts to the spectrum. `1.0` = exact `pinv` (behaviour before this option). The kept/total rank is logged and returned in `diagnostics`. |
-| `ridge_lambda` | `1.0` | float | Stage 2 `global_ridge`/`block_ridge`/`concat_ridge` regularization. |
+| `ridge_lambda` | `1.0` | float | Stage 2 regularization for `global_ridge`, `block_ridge`, `concat_ridge`, and `joint_block_ridge`. |
 | `mlp_hidden_dim` | `1024` | int | `global_mlp` only. |
 | `mlp_epochs` | `100` | int | `global_mlp` only. |
 | `feature_cache_dir` | `"src/.cache/steer_features"` | path | Where computed features are cached/looked up. |
@@ -167,6 +168,8 @@ L'augmentation è applicata **solo** allo split di train, e sempre quando l'over
 ## ⚠️ La regola che conta
 
 **Il preprocessing cambia la geometria dell'input, quindi la stessa variabile d'ambiente va passata anche agli entrypoint di eval.** Accendere l'override in training e dimenticarsene in `vision_merge` / `vision_rebase` / `vision_linear_probe` / `vision_logit_kl` / `vision_connectivity` / `vision_block_extension` valuta il checkpoint su una distribuzione di input diversa da quella su cui è stato addestrato, e produce numeri sbagliati **in silenzio**.
+
+In `vision_rebase`, `MR_SVHN_PREPROCESS=1` abilita il preprocessing personalizzato anche per trasferimenti come ViT-B → ViT-L. `MR_SVHN_PREPROCESS_SCOPE=source` lo applica solo al source. I campi `svhn_source_custom_preprocess` e `svhn_target_custom_preprocess` consentono di scegliere il preprocessing per ciascun modello. Gli sweep basati sulle variabili d'ambiente usano directory di cache dedicate. Con la configurazione per singolo modello, i tag Steer usano i suffissi `svhn-custom` o `svhn-clip` e possono essere impostati esplicitamente.
 
 In uno script sbatch basta esportarla una volta in testa:
 
