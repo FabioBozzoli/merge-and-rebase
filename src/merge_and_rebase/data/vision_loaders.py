@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import hashlib
 import urllib.request
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
@@ -298,6 +299,17 @@ def load_hf_splits(
     dataset splits up front, which can be noisy and slower on datasets with many
     named shards.
     """
+    def load_dataset(*args, **load_kwargs):
+        if os.environ.get("MR_SERIALIZE_HF_DATASET_PREPARE") != "1":
+            return hf_load_dataset(*args, **load_kwargs)
+        from filelock import FileLock
+        cache_root = Path(os.environ.get("HF_DATASETS_CACHE", str(Path.home() / ".cache/huggingface/datasets")))
+        cache_root.mkdir(parents=True, exist_ok=True)
+        key = hashlib.sha256(f"{path}:{config}".encode()).hexdigest()[:20]
+        # Cross-node lock covers download/Arrow preparation, not model evaluation.
+        with FileLock(str(cache_root / f"refract_prepare_{key}.lock"), timeout=14400):
+            return hf_load_dataset(*args, **load_kwargs)
+
     allowed = set(allowed_splits)
     wanted = list(dict.fromkeys(requested_splits if requested_splits is not None else allowed_splits))
     if not wanted:
@@ -312,9 +324,9 @@ def load_hf_splits(
     for split in wanted:
         try:
             if config is None:
-                out[split] = hf_load_dataset(path, split=split, **kwargs)
+                out[split] = load_dataset(path, split=split, **kwargs)
             else:
-                out[split] = hf_load_dataset(path, config, split=split, **kwargs)
+                out[split] = load_dataset(path, config, split=split, **kwargs)
         except Exception as exc:
             errors[split] = f"{type(exc).__name__}: {exc}"
 
@@ -324,7 +336,7 @@ def load_hf_splits(
     # Fallback: load everything only if direct per-split loading did not satisfy
     # the requested keys. This preserves compatibility with unusual dataset
     # builders while keeping the common path quiet and minimal.
-    ds = hf_load_dataset(path, config, **kwargs) if config else hf_load_dataset(path, **kwargs)
+    ds = load_dataset(path, config, **kwargs) if config else load_dataset(path, **kwargs)
     if isinstance(ds, DatasetDict):
         filtered = {k: v for k, v in ds.items() if k in wanted}
         if len(filtered) == len(wanted):

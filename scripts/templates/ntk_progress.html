@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="300">
+<title>NTK · Analisi dei residui DataComp XL</title>
+<style>
+:root{--ink:#172d39;--muted:#60717a;--line:#dce4e7;--paper:#f4f7f8;--accent:#245c71;--ok:#26765f;--warn:#946113;--bad:#a43838}*{box-sizing:border-box}body{margin:0;color:var(--ink);background:var(--paper);font:15px/1.6 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}aside{position:fixed;inset:0 auto 0 0;width:230px;padding:34px 25px;background:#172d39;color:#fff}aside .brand{font-size:26px;font-weight:750;letter-spacing:-1px}aside small{color:#afc3cd}nav{margin-top:42px}nav a{display:block;color:#cedbe2;text-decoration:none;padding:9px 0}nav a:hover{color:#fff}.aside-note{margin-top:35px;font-size:12px;color:#afc3cd}main{max-width:1550px;margin-left:230px;padding:40px 48px 80px}h1{font-size:clamp(28px,3vw,42px);line-height:1.15;letter-spacing:-1px;margin:12px 0 18px}h2{font-size:23px;margin:0 0 10px}h3{font-size:16px;margin:0 0 12px}.eyebrow{text-transform:uppercase;letter-spacing:2px;color:var(--accent);font-size:12px;font-weight:750}.muted{color:var(--muted)}.timestamp{font-size:12px;color:var(--muted)}section{scroll-margin-top:20px;margin-top:35px}.card{background:#fff;border:1px solid var(--line);border-radius:12px;padding:24px;margin-top:16px}.grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}.kpi{background:#fff;border:1px solid var(--line);border-radius:12px;padding:18px}.number{font-size:30px;font-weight:700;letter-spacing:-1px}.label{font-size:12px;color:var(--muted)}.notice{border-left:3px solid var(--accent);background:#e8f0f3;padding:13px 18px;margin:18px 0}.notice.warning{border-color:var(--warn);background:#fff5e3}.badge{display:inline-block;font-size:11px;font-weight:750;border-radius:20px;padding:3px 9px;background:#e8edf0;color:var(--muted)}.badge.complete{background:#e3f2eb;color:var(--ok)}.badge.partial{background:#fff0d6;color:var(--warn)}.badge.validation_failed{background:#fce5e5;color:var(--bad)}.pair-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}.pair{padding:16px;border:1px solid var(--line);border-radius:10px;background:#fff;cursor:pointer;text-align:left;color:inherit;font:inherit}.pair:hover{border-color:var(--accent)}.pair strong{display:block}.pair p{margin:8px 0 0;font-size:12px}.bar{height:5px;background:#e7edef;border-radius:5px;margin-top:12px;overflow:hidden}.bar span{display:block;height:100%;background:var(--accent)}.controls{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:20px 0}label{font-size:12px;font-weight:650}select,input{font:inherit;border:1px solid #c6d2d8;background:#fff;border-radius:6px;padding:7px 10px;color:var(--ink)}.tabs{display:flex;gap:7px;flex-wrap:wrap;margin-bottom:16px}.tabs button,.download{font:inherit;font-size:13px;border:1px solid var(--line);border-radius:6px;padding:7px 12px;background:#fff;color:var(--accent);cursor:pointer;text-decoration:none}.tabs button.active{background:var(--accent);color:white}.tabs button:disabled{opacity:.4;cursor:default}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;font-size:13px}th{text-align:left;color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.5px;background:#f4f7f8}th,td{padding:11px 12px;border-bottom:1px solid var(--line);white-space:nowrap}td.num{text-align:right;font-variant-numeric:tabular-nums}tbody tr:hover{background:#fafcfd}img.chart{display:block;width:100%;height:auto}.empty{padding:35px 10px;text-align:center;color:var(--muted)}.definition-grid{display:grid;grid-template-columns:1fr 1fr;gap:24px}code{font-size:12px;overflow-wrap:anywhere;white-space:normal}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;max-height:300px;overflow:auto}a{color:var(--accent)}.small{font-size:12px}.footer{margin-top:40px;border-top:1px solid var(--line);padding-top:18px;font-size:12px;color:var(--muted)}@media(max-width:1100px){main{padding:30px 24px}.grid,.pair-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:700px){aside{position:relative;width:auto;padding:20px}nav{margin-top:14px;display:flex;gap:15px;flex-wrap:wrap}nav a{padding:0}.aside-note{display:none}main{margin-left:0;padding:24px 16px}.grid,.pair-grid,.definition-grid{grid-template-columns:1fr 1fr}.number{font-size:24px}.card{padding:16px}}@media print{aside,.tabs,.controls,.download{display:none}main{margin:0;padding:0}.card{break-inside:avoid}body{background:#fff}}
+
+/* Layout of the supplied ReFract explorer; residual semantics remain explicit. */
+body{background:#f2f5f8;color:#17293c}header{padding:32px max(24px,4vw);background:#142d42;color:white}header h1{font-size:30px;letter-spacing:0;margin:8px 0}header p{max-width:1000px;line-height:1.6;color:#cadbe6}header .eyebrow{color:#7ee0cc}header .timestamp{color:#cadbe6}main{margin:0;max-width:none;padding:24px 4vw}section#explorer{margin-top:0}.filter-nav{display:flex;gap:12px;flex-wrap:wrap;background:white;padding:18px;border-radius:14px;margin:0}.filter-nav label{font-size:12px;font-weight:650;display:flex;flex-direction:column;gap:6px}.filter-nav select{font:inherit;padding:10px;border:1px solid #c7d3dd;border-radius:7px}.filter-nav select:focus{outline:2px solid #117d92}.info{line-height:1.6;font-size:14px;margin:18px 0}.legend{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:18px 0;font-size:13px}.colorbar{width:200px;height:13px;background:linear-gradient(90deg,#20366d,#278d9c,#f3e8a0);border-radius:6px}#heatmaps{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,570px),1fr));gap:20px}.heatmap-card{background:white;border:1px solid #dce4eb;border-radius:14px;padding:18px;min-width:0}.heatmap-card h3{font-size:19px;margin:0 0 6px}.heatmap-card svg{display:block;width:100%;min-width:520px}.heatmap-card .sub{font-size:12px;color:#536579;overflow-wrap:anywhere}.heatmap-card .stats{display:flex;gap:20px;flex-wrap:wrap;font-size:13px;margin:10px 0}.heatmap-card details{margin-top:12px;font-size:13px}.heatmap-card summary{cursor:pointer}.heatmap-card th,.heatmap-card td{padding:6px;border:1px solid #dce4eb;font-size:11px}.heatmap-card svg text{font-family:system-ui,sans-serif}.heatmap-card button{margin:10px 0}.card{border-radius:14px}@media(max-width:700px){header{padding:24px 16px}main{padding:20px 16px}}
+
+</style>
+</head>
+<body>
+<header><div class="eyebrow">Analisi dei fine-tuning linearizzati</div><h1>Esplora i residui NTK</h1><p class="muted">Residui tra fine-tuning NTK e pretraining, nello spazio delle attivazioni e dei logits. Ogni modello viene valutato esclusivamente sul dataset del proprio fine-tuning.</p><div id="timestamp" class="timestamp"></div><p class="small">Struttura ispirata al report ReFract fornito: filtri, heatmap, scala colori e tabelle espandibili. I valori qui rappresentano i residui NTK, non errori di ridge cross-block.</p></header>
+<main>
+<!--STATIC_OVERVIEW-->
+<section id="explorer" aria-label="Esplora le heatmap">
+<nav class="filter-nav" aria-label="Filtri heatmap">
+<label>Modelli<select id="model"><option value="all">Entrambi</option><option value="vitb16">ViT-B/16</option><option value="vitl14">ViT-L/14</option></select></label>
+<label>Dataset<select id="dataset"><option value="all">Tutti i dataset</option></select></label>
+<label>Esempi per classe<select id="shot"><option value="full">Test completo / avanzamento</option><option value="all">Tutti i sottoinsiemi</option><option value="1">1 per classe</option><option value="2">2 per classe</option><option value="5">5 per classe</option><option value="10">10 per classe</option><option value="20">20 per classe</option></select></label>
+<label>Split<select disabled aria-label="Split di valutazione"><option>Test</option></select></label>
+<label>Metrica<select id="metric"></select></label>
+<label>Statistica<select id="stat"><option value="mean">Media per immagine</option><option value="std">Deviazione standard</option><option value="median">Mediana</option><option value="p10">Percentile 10</option><option value="p90">Percentile 90</option><option value="rms">RMS delle norme per immagine</option></select></label>
+<label>Scala colori<select id="scale"><option value="shared">Comune alle heatmap mostrate</option><option value="local">Separata per heatmap</option></select></label>
+<label>Valori nelle celle<select id="numbers"><option value="yes">Visibili</option><option value="no">Nascosti</option></select></label>
+</nav>
+<div class="info" id="heatmap-info"></div>
+<div class="legend"><span id="lo"></span><span class="colorbar"></span><span id="hi"></span><span>Grigio: nessuna misura disponibile. Il colore indica l’entità della misura, non una prestazione migliore o peggiore.</span></div>
+<div id="heatmaps" aria-label="Heatmap dei residui"></div>
+<p class="small muted">Ogni heatmap mostra un modello e un sottoinsieme. Righe: dataset; colonne: gruppi di parametri STEER o uscite transformer, secondo la metrica. Le righe parziali riportano campioni disponibili / attesi. Passa sulle celle per i dettagli e apri le tabelle per leggere o esportare i numeri.</p>
+</section>
+<section id="overview"><h2>Avanzamento delle analisi</h2><p class="muted">I dati parziali vengono aggiornati quando arrivano nuovi shard. Non rappresentano ancora il test completo.</p><div id="overview-kpis" class="grid"></div><div id="pairs" class="pair-grid" style="margin-top:18px"></div></section>
+<section id="training"><h2>Risultati dei fine-tuning</h2><p class="muted">Accuracy sul test del checkpoint scelto sulla validation. I sottoinsiemi per classe riguardano la valutazione, non nuovi training few-shot.</p><div class="card scroll"><table><thead><tr><th>Modello</th><th>Dataset</th><th>Zero-shot test</th><th>NTK validation</th><th>NTK test</th><th>Epoca migliore</th><th>Epoche eseguite</th></tr></thead><tbody id="training-body"></tbody></table></div></section>
+<section id="analysis"><h2>Residui per modello e dataset</h2><div class="controls"><label>Modello <select id="arch"><option value="vitb16">ViT-B/16</option><option value="vitl14">ViT-L/14</option></select></label><label>Dataset <select id="task"></select></label><button class="download" id="export-csv">Scarica tabella per blocco</button></div><div class="tabs" id="subset-tabs"></div><div id="coverage"></div><div id="metric-kpis" class="grid"></div><div class="card" id="chart-box"></div><div class="card"><h3>Dettaglio per blocco</h3><p class="small muted">Medie delle norme per immagine. Indici da 0; lo stem è incluso nel gruppo 0. L’ultimo gruppo parametrico contiene ln_post e proj e non è un’uscita transformer intermedia.</p><div class="scroll"><table><thead><tr><th>Gruppo</th><th>Feature L2</th><th>Feature RMS</th><th>Logits L2</th><th>Logits RMS</th><th>Attivazione media L2</th><th>Logit lens L2</th></tr></thead><tbody id="blocks"></tbody></table></div></div><div class="card"><h3>Verifiche e cancellazioni</h3><div id="checks"></div><details><summary>Classi e provenienza</summary><pre id="provenance"></pre></details></div></section>
+<section id="method"><h2>Metodo e interpretazione</h2><div class="card definition-grid"><div><h3>Due domande diverse</h3><p><strong>Contributi per gruppo di parametri:</strong> JVP del residuo all’output finale, con direzione limitata al gruppo STEER. La somma viene verificata contro il residuo globale.</p><p><strong>Uscite intermedie:</strong> differenza tra attivazione linearizzata fine-tuned e pretrainata dopo ogni transformer block. Include gli effetti propagati dai blocchi precedenti.</p></div><div><h3>Normalizzazioni</h3><p>Le feature e i logits <strong>additivi STEER</strong> precedono la rinormalizzazione finale. I residui <strong>effettivi</strong> includono le normalizzazioni del classificatore.</p><p>La logit lens intermedia usa CLS, ln_post e proiezione del pretraining, normalizzazione e testa testuale fissa del dataset. Non è una testa addestrata per il blocco.</p></div><div><h3>Campioni e confronti</h3><p>Test split del training: seed 42 e validation fraction 0,1. Sottoinsiemi da 1/2/5/10/20 per classe fissati sul test intero, annidati e condivisi tra architetture. Durante una run può essere disponibile solo una parte di quei campioni.</p><p>Le norme sono calcolate per immagine, prima dell’aggregazione. RMS e norme relative aiutano a confrontare dimensioni diverse. Le scale dei logits dipendono anche dal numero di classi.</p></div><div><h3>Cosa non conclude il report</h3><p>Una norma elevata misura un cambiamento, non dimostra da sola dove risieda la conoscenza. La somma delle norme dei contributi non coincide con la norma del residuo totale: i contributi possono cancellarsi.</p><p>Un risultato viene dichiarato completo solo dopo copertura dell’intero test e verifica delle accuracy rispetto al checkpoint.</p></div></div></section>
+<section id="monitor"><h2>Monitoraggio ed esportazioni</h2><div class="card"><p id="monitor-note"></p><div id="recovery-note"></div><p><a class="download" href="progress_statistics.csv">Tutte le statistiche CSV</a> <a class="download" href="progress_snapshot.json">Snapshot JSON</a></p><p class="small muted">Le immagini sono incorporate nel file: puoi scaricare index.html e aprirlo senza connessione. Per vedere dati futuri serve riaprire o ricaricare la copia aggiornata dal server.</p><details><summary>Stato Slurm acquisito all’aggiornamento</summary><pre id="queue"></pre></details></div></section>
+<div class="footer">Report generato automaticamente sul cluster. File sorgente dei checkpoint e conteggi dei campioni disponibili nei dettagli. La pagina sul server si ricarica ogni 5 minuti.</div>
+</main>
+<script>
+const REPORT=/*REPORT_DATA*/{};
+const tasks=['Cars','EuroSAT','DTD','MNIST','RESISC45','GTSRB','SUN397','SVHN'];
+const labels={complete:'Completo',partial:'Parziale',not_started:'In attesa',validation_failed:'Verifica fallita'};
+const num=x=>x==null?'—':Number(x).toLocaleString('it-IT',{maximumFractionDigits:6});
+const pct=x=>x==null?'—':(100*x).toFixed(2)+'%';
+const el=id=>document.getElementById(id);
+function badge(state){const b=document.createElement('span');b.className='badge '+state;b.textContent=labels[state]||state;return b;}
+function cell(row,text,numeric=false){const td=document.createElement('td');td.textContent=text;if(numeric)td.className='num';row.appendChild(td);}
+function kpi(value,label){const d=document.createElement('div');d.className='kpi';const v=document.createElement('div');v.className='number';v.textContent=value;const l=document.createElement('div');l.className='label';l.textContent=label;d.append(v,l);return d;}
+let subset='full';
+function current(){return REPORT.pairs[el('arch').value+'/'+el('task').value];}
+function value(view,key,i=null){const s=view?.metrics?.[key];if(!s)return null;return i==null?s.mean:(Array.isArray(s.mean)?s.mean[i]:null);}
+function blockRows(pair,view){return (pair?.groups||[]).map((name,i)=>[i+' · '+name,...['contribution.feature.l2','contribution.feature.rms','contribution.logits.l2','contribution.logits.rms','activation.mean.l2','activation.lens_logits.l2'].map(k=>value(view,k,i))]);}
+function render(){const pair=current();const views=pair?.views||{};if(!views[subset])subset='full';const view=views[subset];el('subset-tabs').replaceChildren();for(const name of ['full','1','2','5','10','20']){const b=document.createElement('button');b.textContent=name==='full'?'Test completo / avanzamento':name+' per classe';b.disabled=!views[name];b.className=subset===name?'active':'';b.onclick=()=>{subset=name;render();};el('subset-tabs').append(b);}
+const coverage=el('coverage');coverage.replaceChildren();const info=document.createElement('div');info.className='notice'+(!view?.complete||pair?.state==='validation_failed'?' warning':'');info.textContent=pair?.error||(!view?'Nessun risultato di analisi disponibile per questa coppia.':`${view.complete?'Campione completo e verificato':'Risultato PARZIALE'}: ${view.n.toLocaleString('it-IT')} / ${view.expected.toLocaleString('it-IT')} immagini; ${view.classes_seen} / ${view.classes_expected} classi presenti.`);coverage.append(info);
+el('metric-kpis').replaceChildren();for(const [key,label] of [['global.linear_feature.l2','Residuo feature · STEER L2'],['global.effective_feature.l2','Residuo feature effettivo · L2'],['global.linear_logits.l2','Residuo logits additivi · L2'],['global.effective_logits.l2','Residuo logits effettivi · L2']])el('metric-kpis').append(kpi(num(value(view,key)),label));
+el('chart-box').replaceChildren();if(view?.chart){const img=document.createElement('img');img.className='chart';img.src=view.chart;img.alt='Norme per blocco: '+el('arch').value+' '+el('task').value+' '+subset;el('chart-box').append(img);}else{el('chart-box').textContent='I grafici compariranno quando arriveranno i primi risultati.';el('chart-box').classList.add('empty');}
+el('blocks').replaceChildren();if(view)for(const values of blockRows(pair,view)){const row=document.createElement('tr');values.forEach((v,i)=>cell(row,i?num(v):v,!!i));el('blocks').append(row);}
+el('checks').replaceChildren();if(view){const table=document.createElement('table');for(const [metric,label] of [['check.feature_max_abs','Errore ricostruzione feature'],['check.logit_max_abs','Scarto logits propagato dalle feature'],['check.projection_distributivity_max_abs','Errore distributività proiezione FP64'],['contribution.feature.cancellation_ratio','Rapporto norma somma / somma norme · feature'],['contribution.logits.cancellation_ratio','Rapporto norma somma / somma norme · logits'],['global.readout_linearization_error.relative','Errore relativo della linearizzazione del readout']]){const row=document.createElement('tr');cell(row,label);cell(row,num(value(view,metric)),true);table.append(row);}el('checks').append(table);}
+el('provenance').textContent=JSON.stringify({manifest:pair?.source,test_fingerprint:pair?.test_fingerprint,subset,coverage:view?`${view.n}/${view.expected}`:null,class_counts:view?.class_counts,test_indices:view?.test_indices},null,2);
+}
+el('timestamp').textContent='Ultimo aggiornamento: '+new Date(REPORT.updated).toLocaleString('it-IT')+' · aggiornamento automatico sul cluster ogni circa 10 minuti, disponibilità CPU permettendo.';
+const pairs=Object.values(REPORT.pairs);el('overview-kpis').append(kpi(pairs.filter(p=>p.state==='complete').length+'/16','Coppie con test completo'),kpi(pairs.reduce((s,p)=>s+(p.complete_shards||0),0)+'/512','Shard completati'),kpi(pairs.reduce((s,p)=>s+p.n,0).toLocaleString('it-IT'),'Valutazioni per immagine salvate'),kpi(REPORT.training.filter(t=>t.completed_epochs===t.epochs).length+'/16','Fine-tuning completati'));
+for(const [key,pair] of Object.entries(REPORT.pairs)){const b=document.createElement('button');b.className='pair';const strong=document.createElement('strong');strong.textContent=key.replace('vitb16','ViT-B/16').replace('vitl14','ViT-L/14').replace(/\/(Cars|EuroSAT|DTD|MNIST|RESISC45|GTSRB|SUN397|SVHN)$/,' · $1');const p=document.createElement('p');p.textContent=pair.expected?`${pair.n.toLocaleString('it-IT')} / ${pair.expected.toLocaleString('it-IT')} immagini`:'In attesa del primo shard';const bar=document.createElement('div');bar.className='bar';const fill=document.createElement('span');fill.style.width=(pair.expected?100*pair.n/pair.expected:0)+'%';bar.append(fill);b.append(strong,badge(pair.state),p,bar);b.onclick=()=>{const [arch,task]=key.split('/');el('arch').value=arch;el('task').value=task;subset='full';render();el('analysis').scrollIntoView({behavior:'smooth'});};el('pairs').append(b);}
+for(const t of REPORT.training){const row=document.createElement('tr');[t.arch==='vitb16'?'ViT-B/16':'ViT-L/14',t.task,pct(t.zero_shot),pct(t.validation),pct(t.test),t.best_epoch,t.completed_epochs+'/'+t.epochs].forEach((v,i)=>cell(row,v,i>1));el('training-body').append(row);}
+for(const task of tasks){const option=document.createElement('option');option.value=option.textContent=task;el('task').append(option);}el('arch').onchange=el('task').onchange=()=>{subset='full';render();};
+const METRIC_NAMES={
+ 'contribution.feature.l2':'Contributi finali · feature L2',
+ 'contribution.feature.relative':'Contributi finali · feature relative',
+ 'contribution.feature.rms':'Contributi finali · feature RMS',
+ 'contribution.logits.l2':'Contributi finali · logits L2',
+ 'contribution.logits.relative':'Contributi finali · logits relativi',
+ 'contribution.logits.rms':'Contributi finali · logits RMS',
+ 'activation.mean.l2':'Uscite intermedie · token medi L2',
+ 'activation.mean.relative':'Uscite intermedie · token medi relativi',
+ 'activation.mean.rms':'Uscite intermedie · token medi RMS',
+ 'activation.cls.l2':'Uscite intermedie · CLS L2',
+ 'activation.cls.relative':'Uscite intermedie · CLS relative',
+ 'activation.cls.rms':'Uscite intermedie · CLS RMS',
+ 'activation.tokens.l2':'Uscite intermedie · tutti i token Frobenius',
+ 'activation.tokens.relative':'Uscite intermedie · tutti i token relativi',
+ 'activation.tokens.rms':'Uscite intermedie · tutti i token RMS',
+ 'activation.lens_logits.l2':'Uscite intermedie · logit lens L2',
+ 'activation.lens_logits.relative':'Uscite intermedie · logit lens relativa',
+ 'activation.lens_logits.rms':'Uscite intermedie · logit lens RMS',
+ 'global.linear_feature.l2':'Residuo globale · feature STEER L2',
+ 'global.effective_feature.l2':'Residuo globale · feature effettive L2',
+ 'global.linear_logits.l2':'Residuo globale · logits STEER L2',
+ 'global.effective_logits.l2':'Residuo globale · logits effettivi L2'
+};
+function heatmapData(report,models,datasets,subsets,metric,stat){
+ const cards=[];
+ for(const arch of models)for(const subset of subsets){
+  const groups=metric.startsWith('activation.')?(arch==='vitb16'?12:24):metric.startsWith('contribution.')?(arch==='vitb16'?13:25):1;
+  const rows=datasets.map(task=>{
+   const pair=report.pairs[arch+'/'+task];const view=pair?.views?.[subset];
+   const data=view?.metrics?.[metric]?.[stat];const vector=Array.isArray(data)?data:(data==null?[]:[data]);
+   return {task,values:Array.from({length:groups},(_,i)=>Number.isFinite(vector[i])?vector[i]:null),n:view?.n||0,expected:view?.expected??(subset==='full'?pair?.expected:null),complete:!!view?.complete&&pair?.state!=='validation_failed',unvalidated:pair?.state==='validation_failed',error:pair?.error};
+  });
+  cards.push({arch,subset,groups,rows});
+ }
+ return cards;
+}
+function extent(cards){const values=cards.flatMap(c=>c.rows.flatMap(r=>r.values)).filter(v=>v!=null);return values.length?[Math.min(...values),Math.max(...values)]:[null,null];}
+function heatColor(value,low,high){
+ if(value==null||low==null)return '#e5e9ed';
+ const t=high===low?.5:Math.max(0,Math.min(1,(value-low)/(high-low)));
+ const stops=[[32,54,109],[39,141,156],[243,232,160]];const q=t<.5?t*2:(t-.5)*2;const a=t<.5?stops[0]:stops[1],b=t<.5?stops[1]:stops[2];
+ return 'rgb('+a.map((v,i)=>Math.round(v+(b[i]-v)*q)).join(',')+')';
+}
+function svgNode(tag,attributes={},text=null){const n=document.createElementNS('http://www.w3.org/2000/svg',tag);for(const[k,v]of Object.entries(attributes))n.setAttribute(k,v);if(text!=null)n.textContent=text;return n;}
+function saveTable(rows,name){const text=rows.map(row=>row.map(v=>'"'+String(v??'').replaceAll('"','""')+'"').join(',')).join('\n');const url=URL.createObjectURL(new Blob([text],{type:'text/csv;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download=name;a.click();URL.revokeObjectURL(url);}
+function renderHeatmaps(){
+ const models=el('model').value==='all'?['vitb16','vitl14']:[el('model').value];const datasets=el('dataset').value==='all'?tasks:[el('dataset').value];const subsets=el('shot').value==='all'?['full','1','2','5','10','20']:[el('shot').value];const metric=el('metric').value,stat=el('stat').value;
+ const cards=heatmapData(REPORT,models,datasets,subsets,metric,stat);const shared=extent(cards);el('lo').textContent=num(shared[0]);el('hi').textContent=num(shared[1]);
+ el('heatmap-info').textContent=(METRIC_NAMES[metric]||metric)+' · '+el('stat').selectedOptions[0].textContent+'. Statistiche sulle immagini disponibili, non sui seed. Le righe parziali possono contenere campioni diversi tra modelli: usa i risultati completi per confronti conclusivi.';
+ el('heatmaps').replaceChildren();
+ for(const card of cards){
+  const range=el('scale').value==='shared'?shared:extent([card]);const outer=document.createElement('article');outer.className='heatmap-card';
+  const title=document.createElement('h3');title.textContent=(card.arch==='vitb16'?'ViT-B/16':'ViT-L/14')+' · '+(card.subset==='full'?'Test completo / avanzamento':card.subset+' esempi per classe');
+  const sub=document.createElement('div');sub.className='sub';sub.textContent=metric+' · '+stat+' · '+(metric.startsWith('activation.')?'Uscite transformer':metric.startsWith('contribution.')?'Gruppi parametrici STEER':'Output finale');
+  const stats=document.createElement('div');stats.className='stats';stats.textContent=`Righe complete: ${card.rows.filter(r=>r.complete).length}/${card.rows.length} · Intervallo: ${num(range[0])} – ${num(range[1])}`;
+  outer.append(title,sub,stats);
+  const cw=card.groups>16?36:43,ch=38,left=180,top=32,width=left+cw*card.groups+10,height=top+ch*card.rows.length+44;
+  const svg=svgNode('svg',{viewBox:`0 0 ${width} ${height}`,role:'img','aria-label':title.textContent+' '+metric});
+  for(let i=0;i<card.groups;i++){let name=card.groups===1?'finale':String(i);if(metric.startsWith('contribution.')){if(i===0)name='0*';if(i===card.groups-1)name='out';}svg.append(svgNode('text',{x:left+(i+.5)*cw,y:20,'text-anchor':'middle','font-size':11,fill:'#536579'},name));}
+  for(const [j,row]of card.rows.entries()){
+   const y=top+j*ch;const coverage=row.expected==null?'in attesa':`${row.n}/${row.expected}${row.unvalidated?' · da verificare':row.complete?'':' · parziale'}`;
+   svg.append(svgNode('text',{x:7,y:y+15,'font-size':12,fill:'#17293c'},row.task));svg.append(svgNode('text',{x:7,y:y+29,'font-size':9,fill:row.complete?'#26765f':'#946113'},coverage));
+   for(let i=0;i<card.groups;i++){
+    const value=row.values[i],x=left+i*cw;const rect=svgNode('rect',{x,y,width:cw-1,height:ch-1,rx:2,fill:heatColor(value,...range)});
+    rect.append(svgNode('title',{},`${row.task} · blocco ${i}\n${metric} (${stat}): ${value??'non disponibile'}\nCampioni: ${coverage}${row.error?'\n'+row.error:''}`));svg.append(rect);
+    if(el('numbers').value==='yes'&&value!=null){const t=range[1]===range[0]?.5:(value-range[0])/(range[1]-range[0]);const s=Math.abs(value)>=1000?value.toExponential(1):Math.abs(value)<.001&&value!==0?value.toExponential(1):value.toFixed(3);const label=svgNode('text',{x:x+(cw-1)/2,y:y+23,'text-anchor':'middle','font-size':9,fill:t>.62?'#17293c':'white','pointer-events':'none'},s);svg.append(label);}
+   }
+  }
+  svg.append(svgNode('text',{x:left,y:height-9,'font-size':10,fill:'#536579'},metric.startsWith('contribution.')?'0*: stem + primo blocco · out: ln_post + proiezione':'Indici dei blocchi da 0'));
+  const scroll=document.createElement('div');scroll.className='scroll';scroll.append(svg);outer.append(scroll);
+  const detail=document.createElement('details'),summary=document.createElement('summary');summary.textContent='Tabella dei valori ed esportazione CSV';detail.append(summary);
+  const table=document.createElement('table'),thead=document.createElement('thead'),header=document.createElement('tr');const cols=Array.from({length:card.groups},(_,i)=>card.groups===1?'finale':metric.startsWith('contribution.')&&i===card.groups-1?'output':String(i));['Dataset','Campioni','Stato',...cols].forEach(t=>{const th=document.createElement('th');th.textContent=t;header.append(th);});thead.append(header);table.append(thead);const body=document.createElement('tbody');const csv=[['dataset','available','expected','state',...cols]];
+  for(const row of card.rows){const tr=document.createElement('tr');[row.task,`${row.n}/${row.expected??'?'}`,row.complete?'completo':row.n?'parziale':'in attesa',...row.values.map(num)].forEach((v,i)=>cell(tr,v,i>2));body.append(tr);csv.push([row.task,row.n,row.expected,row.complete?'complete':'partial',...row.values]);}table.append(body);const tableScroll=document.createElement('div');tableScroll.className='scroll';tableScroll.append(table);detail.append(tableScroll);const download=document.createElement('button');download.className='download';download.textContent='Scarica CSV di questa heatmap';download.onclick=()=>saveTable(csv,`${card.arch}_${card.subset}_${metric}_${stat}.csv`);detail.append(download);outer.append(detail);el('heatmaps').append(outer);
+ }
+}
+function setupHeatmaps(){
+ for(const task of tasks){const option=document.createElement('option');option.value=option.textContent=task;el('dataset').append(option);}
+ for(const[key,name]of Object.entries(METRIC_NAMES)){const option=document.createElement('option');option.value=key;option.textContent=name;el('metric').append(option);}
+ el('metric').value='contribution.feature.rms';for(const id of ['model','dataset','shot','metric','stat','scale','numbers'])el(id).onchange=renderHeatmaps;renderHeatmaps();
+}
+
+const first=Object.entries(REPORT.pairs).find(([,p])=>Object.keys(p.views||{}).length);if(first){const[a,t]=first[0].split('/');el('arch').value=a;el('task').value=t;}
+el('export-csv').onclick=()=>{const rows=[['group','feature_l2','feature_rms','logits_l2','logits_rms','activation_mean_l2','lens_logits_l2'],...blockRows(current(),current()?.views?.[subset])];const text=rows.map(row=>row.map(v=>'"'+String(v??'').replaceAll('"','""')+'"').join(',')).join('\n');const url=URL.createObjectURL(new Blob([text],{type:'text/csv;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download=`${el('arch').value}_${el('task').value}_${subset}_blocks.csv`;a.click();URL.revokeObjectURL(url);};
+if(REPORT.supervision){const state=REPORT.supervision;const note=el('recovery-note');note.className='notice'+(state.paused_reason||Object.keys(state.blocked||{}).length?' warning':'');note.textContent='Supervisione tmux: '+(state.complete_shards??'?')+'/512 shard completi; '+(state.active_indices||[]).length+' attivi. Nodi esclusi: '+(state.excluded_nodes||[]).join(', ')+'. '+(state.paused_reason||state.controller_error||'Errori non riconosciuti bloccati per verifica.');const link=document.createElement('a');link.href='supervision/state.json';link.textContent=' Diagnostica e cronologia.';note.append(link);}el('queue').textContent=REPORT.queue.detail;el('monitor-note').textContent=REPORT.queue.active?'Aggiornamento attivo su Slurm. I job e il report continuano anche a PC spento. La frequenza effettiva dipende dalla coda CPU.':'Il job di analisi risulta terminato (o non monitorato): questo è l’ultimo snapshot. Eventuali coppie incomplete restano esplicitamente marcate.';render();setupHeatmaps();
+</script>
+</body>
+</html>

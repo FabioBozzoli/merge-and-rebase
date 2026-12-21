@@ -558,7 +558,7 @@ def main() -> None:
                 # comparing different calibration samples against the same
                 # held-out data, not also reshuffling what's held out.
                 seed=_VAL_TEST_SPLIT_SEED,
-                svhn_custom_preprocess=svhn_custom_preprocess,
+                svhn_custom_preprocess=bool(cfg.get("svhn_target_custom_preprocess", svhn_custom_preprocess)),
             )
 
             classnames = list(loaders.classnames)
@@ -606,7 +606,7 @@ def main() -> None:
                     pin_memory=True,
                     val_fraction=float(cfg.get("val_fraction", 0.1)),
                     seed=_VAL_TEST_SPLIT_SEED,
-                    svhn_custom_preprocess=svhn_custom_preprocess,
+                    svhn_custom_preprocess=bool(cfg.get("svhn_source_custom_preprocess", svhn_custom_preprocess)),
                 )
 
             task_source_base_sd = source_base_sd
@@ -976,6 +976,8 @@ def main() -> None:
                     preprocess_tag = "custom" if svhn_custom_preprocess else "clip"
                     steer_source_tag = f"{steer_source_tag}_svhn-{preprocess_tag}"
                     steer_target_tag = f"{steer_target_tag}_svhn-{preprocess_tag}"
+                steer_source_tag = str(cfg.get("steer_source_cache_tag", steer_source_tag))
+                steer_target_tag = str(cfg.get("steer_target_cache_tag", steer_target_tag))
                 steer_method_params = dict(method_params)
                 steer_seed = int(steer_method_params.pop("seed", cfg.get("seed", 42)))
                 prepared = method.prepare(

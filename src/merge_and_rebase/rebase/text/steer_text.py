@@ -46,6 +46,7 @@ Limits, enforced at runtime:
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -60,6 +61,9 @@ from ..methods.steer import (
     _BLOCK_GROUP_STRATEGIES,
     _few_shot,
     _fit_block_ridge,
+    _fit_concat_ridge,
+    _fit_joint_block_ridge,
+    _predict_joint_block_ridge,
     _fit_global_mlp,
     _load_or_compute_split,
     _predict_block_ridge,
@@ -214,21 +218,32 @@ def _pooled_features(model: nn.Module, batch: Mapping[str, torch.Tensor], device
     return out.logits
 
 
-def _masked_mean(hidden: torch.Tensor, attention_mask: torch.Tensor | None) -> torch.Tensor:
-    """Mean-pool ``[B, T, D]`` over real tokens. Text twin of ``steer._pool_block_output``."""
-    if hidden.ndim != 3:
-        return hidden
-    if attention_mask is None:
-        return hidden.mean(dim=1)
-    mask = attention_mask.to(dtype=hidden.dtype, device=hidden.device).unsqueeze(-1)
-    return (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1.0)
+from .encoder_classifier import masked_mean as _masked_mean, pool_features
+
+
+def block_attention_out_projections(model: nn.Module) -> list[nn.Module]:
+    projections = []
+    for block in block_modules(model):
+        for path in ("layer.0.SelfAttention.o", "self_attn.o_proj", "attention.output.dense"):
+            try:
+                projections.append(block.get_submodule(path))
+                break
+            except AttributeError:
+                continue
+        else:
+            raise ValueError(f"Unsupported attention block: {type(block).__name__}")
+    return projections
 
 
 class _TextBlockCapture:
     """Capture masked-mean-pooled per-block activations during a forward pass."""
 
-    def __init__(self, model: nn.Module) -> None:
-        self.modules = block_modules(model)
+    def __init__(self, model: nn.Module, pooling: str = "global", source: str = "residual") -> None:
+        self.pooling = pooling
+        self.config = model.config
+        self.input_ids: torch.Tensor | None = None
+        self.source = source
+        self.modules = block_attention_out_projections(model) if source == "attention" else block_modules(model)
         self.activations: dict[int, torch.Tensor] = {}
         self.attention_mask: torch.Tensor | None = None
         self._handles: list[Any] = []
@@ -237,13 +252,20 @@ class _TextBlockCapture:
         def hook(_module: nn.Module, _inputs: Any, output: Any) -> None:
             out = output[0] if isinstance(output, (tuple, list)) else output
             if torch.is_tensor(out):
-                self.activations[block_id] = _masked_mean(out, self.attention_mask).detach()
+                self.activations[block_id] = pool_features(
+                    out, self.attention_mask, self.input_ids, self.config, self.pooling
+                ).detach()
 
         return hook
 
     def __enter__(self) -> _TextBlockCapture:
         for block_id, module in enumerate(self.modules):
-            self._handles.append(module.register_forward_hook(self._make_hook(block_id)))
+            if self.source == "attention":
+                def pre_hook(module, inputs, bid=block_id):
+                    return self._make_hook(bid)(module, inputs, inputs[0])
+                self._handles.append(module.register_forward_pre_hook(pre_hook))
+            else:
+                self._handles.append(module.register_forward_hook(self._make_hook(block_id)))
         return self
 
     def __exit__(self, *exc: Any) -> None:
@@ -277,12 +299,15 @@ def _collect_standard_split(
     source_loader: Any,
     target_loader: Any,
     device: torch.device,
-) -> dict[str, torch.Tensor]:
+    need_target_blocks: bool = False,
+    target_block_pooling: str = "global",
+) -> dict[str, Any]:
     """Standard regime: plain forward passes, ``delta_A = f_A_ft(x) - f_A_pre(x)``."""
     features_a: list[torch.Tensor] = []
     delta_a: list[torch.Tensor] = []
     features_b: list[torch.Tensor] = []
     labels: list[torch.Tensor] = []
+    target_blocks = {b: [] for b in range(num_residual_blocks(target) + 1)}
 
     with _head_as_identity(source_finetuned), _head_as_identity(source_pretrained), _head_as_identity(target):
         for batch_a, batch_b in _iter_paired(source_loader, target_loader):
@@ -290,7 +315,17 @@ def _collect_standard_split(
             f_a_pre = _pooled_features(source_pretrained, batch_a, device)
             features_a.append(f_a_pre.cpu())
             delta_a.append((f_a_ft - f_a_pre).cpu())
-            features_b.append(_pooled_features(target, batch_b, device).cpu())
+            if need_target_blocks:
+                with _TextBlockCapture(target, target_block_pooling) as capture:
+                    capture.attention_mask = batch_b.get("attention_mask")
+                    capture.input_ids = batch_b["input_ids"]
+                    out_b = _pooled_features(target, batch_b, device)
+                for b, value in capture.activations.items():
+                    target_blocks[b].append(value.cpu())
+                target_blocks[len(target_blocks) - 1].append(out_b.cpu())
+                features_b.append(out_b.cpu())
+            else:
+                features_b.append(_pooled_features(target, batch_b, device).cpu())
             labels.append(batch_a["labels"].cpu())
 
     return {
@@ -298,6 +333,7 @@ def _collect_standard_split(
         "delta_A": torch.cat(delta_a, dim=0),
         "features_B": torch.cat(features_b, dim=0),
         "y_A": torch.cat(labels, dim=0),
+        **({"features_B_blocks": {b: torch.cat(v) for b, v in target_blocks.items()}} if need_target_blocks else {}),
     }
 
 
@@ -309,6 +345,7 @@ def _collect_linear_split(
     source_loader: Any,
     target_loader: Any,
     device: torch.device,
+    target_block_pooling: str = "global",
 ) -> dict[str, Any]:
     """Linear regime: Taylor-linearized ``delta_A`` via ``LinearizedModule``, split per block.
 
@@ -378,8 +415,9 @@ def _collect_linear_split(
             delta_a_blocks.append(block_residuals)
             labels.append(batch_a["labels"].cpu())
 
-            with _TextBlockCapture(target) as capture:
+            with _TextBlockCapture(target, target_block_pooling) as capture:
                 capture.attention_mask = batch_b.get("attention_mask")
+                capture.input_ids = batch_b["input_ids"]
                 with torch.no_grad():
                     out_b = _pooled_features(target, batch_b, device)
             for b in range(num_target_residual):
@@ -460,6 +498,9 @@ class SteerTextRebase:
         device: str = "cuda",
         feature_regime: str = "standard",
         stage_2_strategy: str = "global_ridge",
+        target_block_pooling: str = "global",
+        block_source: str = "residual",
+        external_feature_pair_dir: str | None = None,
         block_group_strategy: str = "concat",
         feature_cache_dir: str = "src/.cache/steer_text_features",
         force_recompute_features: bool = False,
@@ -480,10 +521,20 @@ class SteerTextRebase:
         **kwargs: Any,
     ) -> dict[str, Any]:
         del kwargs
+        if block_source not in {"residual", "attention"}:
+            raise ValueError("block_source must be residual or attention")
+        if block_source == "attention" and external_feature_pair_dir is None:
+            raise ValueError("attention requires the explicit read-only feature cache")
+        if target_block_pooling not in {"global", "segments"}:
+            raise ValueError("target_block_pooling must be global or segments")
+        if target_block_pooling == "segments" and stage_2_strategy not in {"concat_ridge", "joint_block_ridge"}:
+            raise ValueError("segment pooling requires concat_ridge or joint_block_ridge")
         if feature_regime not in {"standard", "linear"}:
             raise ValueError("steer_text feature_regime must be 'standard' or 'linear'")
-        if stage_2_strategy not in {"global_ridge", "global_mlp", "block_ridge"}:
-            raise ValueError("steer_text stage_2_strategy must be one of: global_ridge, global_mlp, block_ridge")
+        if stage_2_strategy not in {"global_ridge", "global_mlp", "block_ridge", "concat_ridge", "joint_block_ridge"}:
+            raise ValueError("steer_text stage_2_strategy must be one of: global_ridge, global_mlp, block_ridge, concat_ridge, joint_block_ridge")
+        if stage_2_strategy == "joint_block_ridge" and feature_regime != "linear":
+            raise ValueError("steer_text joint_block_ridge requires feature_regime='linear'")
         if stage_2_strategy == "block_ridge" and feature_regime != "linear":
             raise ValueError("steer_text block_ridge requires feature_regime='linear' (per-block deltas are linear-only).")
         if block_group_strategy not in _BLOCK_GROUP_STRATEGIES:
@@ -526,7 +577,7 @@ class SteerTextRebase:
                 "source model, so delta_A is zero. The tuned checkpoint did not load."
             )
 
-        need_blocks = stage_2_strategy == "block_ridge"
+        need_blocks = stage_2_strategy in {"block_ridge", "concat_ridge", "joint_block_ridge"}
 
         def _compute(split: str) -> dict[str, Any]:
             source_loader = getattr(source_loaders, split)
@@ -539,6 +590,8 @@ class SteerTextRebase:
                     source_loader=source_loader,
                     target_loader=target_loader,
                     device=dev,
+                    need_target_blocks=need_blocks,
+                    target_block_pooling=target_block_pooling,
                 )
             return _collect_linear_split(
                 source_pretrained=source_pretrained_model,
@@ -547,6 +600,7 @@ class SteerTextRebase:
                 source_loader=source_loader,
                 target_loader=target_loader,
                 device=dev,
+                target_block_pooling=target_block_pooling,
             )
 
         cache_args = {
@@ -554,14 +608,56 @@ class SteerTextRebase:
             "source_tag": source_tag,
             "target_tag": target_tag,
             "task": task,
-            "feature_regime": feature_regime,
+            "feature_regime": feature_regime + ("__segpool" if target_block_pooling == "segments" else ""),
             "force_recompute_features": force_recompute_features,
-            "need_source_blocks": need_blocks,
+            "need_source_blocks": stage_2_strategy in {"block_ridge", "joint_block_ridge"},
             "need_target_blocks": need_blocks,
             "verbose": verbose,
         }
-        train_data = _load_or_compute_split(split="train", compute_fn=lambda: _compute("train"), **cache_args)
-        test_data = _load_or_compute_split(split="test", compute_fn=lambda: _compute("test"), **cache_args)
+        if external_feature_pair_dir is not None:
+            if block_source != "attention" or target_block_pooling != "segments" or feature_regime != "linear":
+                raise ValueError("external cache requires linear attention segments")
+            def load_external(split):
+                directory = Path(external_feature_pair_dir) / task / "linear" / split
+                data = {name: torch.load(directory / f"{name}.pt", map_location="cpu", weights_only=True, mmap=True)
+                        for name in ("features_A", "delta_A", "features_B", "y_A")}
+                if stage_2_strategy == "joint_block_ridge":
+                    delta_file = directory / "delta_A_blocks.pt"
+                    if not delta_file.is_file():
+                        raise FileNotFoundError(f"joint_block_ridge requires per-block source deltas: {delta_file}")
+                    data["delta_A_blocks"] = torch.load(delta_file, map_location="cpu", weights_only=True, mmap=True)
+                blocks = torch.load(directory / "features_B_blocks_src-attention_pool-mean_segpool.pt",
+                                    map_location="cpu", weights_only=True, mmap=True)
+                blocks = {int(k): v for k, v in blocks.items()}
+                if sorted(blocks) != list(range(len(blocks))) or len(blocks) != len(block_attention_out_projections(target_model)):
+                    raise ValueError(f"Invalid attention block IDs in {directory}")
+                labels = torch.tensor([int(y) for batch in getattr(source_loaders, split) for y in batch["labels"]])
+                if not torch.equal(labels, data["y_A"].long()):
+                    raise ValueError(f"Cache labels/order mismatch in {directory}")
+                n = labels.numel()
+                if any(v.shape[0] != n for v in list(blocks.values()) + list(data.values())):
+                    raise ValueError(f"Cache row count mismatch in {directory}")
+                # Check the actual target feature space and attention capture against cache.
+                batch = next(iter(getattr(target_loaders, split)))
+                with torch.no_grad(), _head_as_identity(target_model), _TextBlockCapture(target_model, "segments", "attention") as capture:
+                    capture.attention_mask = batch.get("attention_mask")
+                    capture.input_ids = batch["input_ids"]
+                    live = _pooled_features(target_model, batch, dev).cpu()
+                count = live.shape[0]
+                if not torch.allclose(live, data["features_B"][:count], atol=2e-4, rtol=2e-3):
+                    raise ValueError(f"Target pooled feature mismatch in {directory}")
+                for b, value in capture.activations.items():
+                    if not torch.allclose(value.cpu(), blocks[b][:count], atol=2e-4, rtol=2e-3):
+                        raise ValueError(f"Attention segments mismatch for block {b} in {directory}")
+                blocks[len(blocks)] = data["features_B"]
+                data["features_B_blocks"] = blocks
+                if verbose:
+                    print(f"{log_prefix} read-only attention segments cache validated: {directory}")
+                return data
+            train_data, test_data = load_external("train"), load_external("test")
+        else:
+            train_data = _load_or_compute_split(split="train", compute_fn=lambda: _compute("train"), **cache_args)
+            test_data = _load_or_compute_split(split="test", compute_fn=lambda: _compute("test"), **cache_args)
 
         f_a = train_data["features_A"].double()
         delta_a = train_data["delta_A"].double()
@@ -644,6 +740,49 @@ class SteerTextRebase:
                 with torch.no_grad():
                     out = _model(global_act.double().to(model_device))
                 return out.to(dtype=global_act.dtype, device=global_act.device)
+
+        elif stage_2_strategy == "concat_ridge":
+            coefficients, concat_info = _fit_concat_ridge(
+                {int(b): v[selected].double() for b, v in train_data["features_B_blocks"].items()},
+                train_target,
+                regularization=ridge_lambda,
+            )
+            coefficients = [c.to(dev) for c in coefficients]
+
+            def correction_fn(activations: Mapping[str, Any], *, _coefficients=coefficients) -> torch.Tensor:
+                global_act = activations["global"]
+                blocks = {int(b): v.double().to(_coefficients[0].device)
+                          for b, v in activations["blocks"].items()}
+                out = _predict_block_ridge(_coefficients, blocks)
+                return out.to(dtype=global_act.dtype, device=global_act.device)
+
+            if verbose:
+                print(f"{log_prefix} concat_ridge: {concat_info}")
+
+        elif stage_2_strategy == "joint_block_ridge":
+            if "delta_A_blocks" not in train_data:
+                raise ValueError("joint_block_ridge requires delta_A_blocks; no global-target fallback")
+            block_targets = train_data["delta_A_blocks"][selected].double() @ logit_map.T @ p_b.T
+            num_source_blocks = int(block_targets.shape[1])
+            fitted, joint_info = _fit_joint_block_ridge(
+                {int(b): v[selected].double() for b, v in train_data["features_B_blocks"].items()},
+                block_targets, regularization=ridge_lambda, regularization_scaling="none"
+            )
+            coefficients = [c.to(dev) for c in fitted]
+
+            def block_correction_fn(activations, *, _coefficients=coefficients, _info=joint_info):
+                return _predict_joint_block_ridge(
+                    _coefficients, activations["blocks"],
+                    num_output_blocks=_info["num_output_blocks"], output_block_dim=_info["output_block_dim"],
+                )
+
+            def correction_fn(activations, *, _predict=block_correction_fn):
+                out = _predict(activations).sum(dim=1)
+                global_act = activations["global"]
+                return out.to(dtype=global_act.dtype, device=global_act.device)
+
+            if verbose:
+                print(f"{log_prefix} joint_block_ridge: {joint_info}")
 
         else:  # block_ridge
             delta_a_blocks_train = train_data["delta_A_blocks"].double()
@@ -736,7 +875,11 @@ class SteerTextRebase:
 
         return {
             "correction_fn": correction_fn,
+            **({"block_correction_fn": block_correction_fn, "joint_block_info": joint_info}
+               if stage_2_strategy == "joint_block_ridge" else {}),
             "stage_2_strategy": stage_2_strategy,
+            "target_block_pooling": target_block_pooling,
+            "block_source": block_source,
             "feature_regime": feature_regime,
             "stage1_regularization_mode": stage1_regularization_mode,
             "num_source_blocks": num_source_blocks,
@@ -783,14 +926,15 @@ def steer_text_correction_context(llm: Any, prepared: Mapping[str, Any], *, alph
     model = getattr(llm, "model", llm)
     _, head = head_linear(model)
     correction_fn = prepared["correction_fn"]
-    need_blocks = prepared.get("stage_2_strategy") == "block_ridge"
+    need_blocks = prepared.get("stage_2_strategy") in {"block_ridge", "concat_ridge", "joint_block_ridge"}
 
-    capture = _TextBlockCapture(model) if need_blocks else None
+    capture = _TextBlockCapture(model, prepared.get("target_block_pooling", "global"), prepared.get("block_source", "residual")) if need_blocks else None
     handles: list[Any] = []
 
     def _mask_hook(_module: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
         if capture is not None:
             capture.attention_mask = kwargs.get("attention_mask")
+            capture.input_ids = kwargs.get("input_ids", args[0] if args else None)
             capture.activations.clear()
 
     def _head_pre_hook(_module: nn.Module, inputs: tuple[Any, ...]) -> tuple[Any, ...]:

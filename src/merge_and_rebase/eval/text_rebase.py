@@ -427,6 +427,8 @@ def _is_hub_model_reference(ref: str) -> bool:
     local file, never a Hub reference, even if its name happens to contain a
     slash.
     """
+    if Path(ref).is_dir():
+        return (Path(ref) / "config.json").is_file()
     if Path(ref).exists():
         return False
     return "/" in ref and not ref.lower().endswith((".pt", ".bin", ".safetensors", ".ckpt", ".pth"))
@@ -489,7 +491,7 @@ def _build_llm(cfg: dict[str, Any], *, role: str, model_kind: str, device: str) 
         model_arch=str(cfg.get(f"{role}_model_arch", cfg.get("model_arch", "auto"))),
         device=device,
         dtype=cfg.get("dtype", None),
-        model_kind=model_kind,
+        model_kind=str(cfg.get(f"{role}_model_kind", model_kind)),
         num_labels=int(cfg.get("num_labels", 3)),
         trust_remote_code=bool(cfg.get("trust_remote_code", False)),
         use_fast_tokenizer=bool(cfg.get("use_fast_tokenizer", True)),
@@ -743,14 +745,14 @@ def main() -> None:
         linear_probe_log_every = int(linear_probe_log_every) if linear_probe_log_every is not None else None
 
         if eval_mode == "head_logits":
-            if model_kind != "sequence_classification":
+            if model_kind not in {"sequence_classification", "encoder_classification"}:
                 raise ValueError("eval_mode='head_logits' requires model_kind='sequence_classification'.")
             if target_task_heads_path is None and not linear_probe_head:
                 raise ValueError(
                     "eval_mode='head_logits' requires config['target_task_heads'] (or 'task_heads'), unless "
                     "'linear_probe_head' is set."
                 )
-        elif model_kind == "sequence_classification":
+        elif model_kind in {"sequence_classification", "encoder_classification"}:
             raise ValueError("eval_mode='prompt' requires model_kind='causal_lm' (there is no head to score).")
         if linear_probe_head and eval_mode != "head_logits":
             raise ValueError(
@@ -944,7 +946,7 @@ def main() -> None:
                 llm_source_finetuned = deepcopy(llm_source)
                 source_model_sd = llm_source_finetuned.model.state_dict()
                 aligned = _load_tuned_source_state_dict(
-                    ckpt_path, base_sd=source_model_sd, source_cfg=source_cfg, model_kind=model_kind
+                    ckpt_path, base_sd=source_model_sd, source_cfg=source_cfg, model_kind=source_cfg.model_kind
                 )
                 # Count differences *before* loading: state_dict() hands back
                 # references to the live parameters, which load_into_model
@@ -975,7 +977,7 @@ def main() -> None:
                 task_delta: dict[str, torch.Tensor] = {}
             else:
                 aligned = _load_tuned_source_state_dict(
-                    ckpt_path, base_sd=source_base_sd, source_cfg=source_cfg, model_kind=model_kind
+                    ckpt_path, base_sd=source_base_sd, source_cfg=source_cfg, model_kind=source_cfg.model_kind
                 )
                 tuned_sd = to_cpu_fp32(aligned)
                 task_delta = TaskVector.from_checkpoints(
@@ -1010,7 +1012,7 @@ def main() -> None:
                 if a_finetuned is None:
                     a_finetuned = deepcopy(llm_source)
                     a_aligned = _load_tuned_source_state_dict(
-                        ckpt_path, base_sd=a_finetuned.model.state_dict(), source_cfg=source_cfg, model_kind=model_kind
+                        ckpt_path, base_sd=a_finetuned.model.state_dict(), source_cfg=source_cfg, model_kind=source_cfg.model_kind
                     )
                     load_into_model(a_finetuned.model, a_aligned, strict=False)
                     if source_task_heads is not None:

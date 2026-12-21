@@ -1,0 +1,587 @@
+PROMPT PER RIPRODURRE REFRACT joint_block_ridge SU UN'ALTRA MACCHINA
+
+Implementa da zero REFRACT joint_block_ridge usando esclusivamente questa specifica autosufficiente. Non riceverai codice, archivi o implementazioni di riferimento. L'obiettivo è riprodurre gli esperimenti originali, preservando formule, dati, selezione del support set e protocollo di valutazione.
+
+Prima di modificare il repository disponibile sulla nuova macchina, individua le sue API per modelli, teste, cache e valutazione. Integra l'algoritmo senza modificare il comportamento delle altre strategie. Non assumere che esistano i nomi di funzioni citati qui: definiscili dove necessario. Le formule e le procedure seguenti sono la specifica normativa.
+
+Un prompt da solo non garantisce accuracy identiche: servono anche gli stessi tensori, teste, checkpoint e split. Su hardware o librerie diversi possono esserci piccole differenze numeriche.
+
+1. COMPORTAMENTO GENERALE
+
+Il metodo lavora nello spazio delle feature e mantiene congelati i backbone.
+
+Sono disponibili:
+- A_0: source pretrained;
+- A_ft: source fine-tuned sul task;
+- B: target pretrained;
+- W_A: testa source fine-tuned;
+- W_B: testa target.
+
+La procedura è:
+1) Costruire con lo Stage 1 una trasformazione delle variazioni source nello spazio finale del target.
+2) Concatenare le feature di tutti i blocchi target e della feature finale target.
+3) Fittare una sola ridge multivariata per predire la concatenazione dei residui source trasformati dallo Stage 1.
+4) Separare l'output nei residui individuali.
+5) Sommare, senza media, tutti i residui predetti.
+6) Aggiungere la correzione alla feature finale del target prima della classificazione.
+
+Registrare la variante come:
+{
+  "feature_regime": "linear",
+  "stage_2_strategy": "joint_block_ridge"
+}
+
+In vision il metodo è steer; nel testo è steer_text.
+
+2. TENSORI E ORDINAMENTO
+
+Per ogni esempio, utilizzare:
+features_A:       [N, D_A]
+delta_A:          [N, D_A]
+delta_A_blocks:   [N, K, D_A]
+features_B:       [N, D_B]
+features_B_blocks: dizionario ordinato con chiavi intere contigue 0, ..., L
+y_A:              [N]
+
+K segue la partizione dei parametri del source, mentre gli input seguono i blocchi del target.
+
+Includere la componente finale aggiuntiva in entrambi i lati:
+- input: blocchi target più features_B;
+- output: residui source per blocco più il residuo della componente finale source.
+
+Non raggruppare i blocchi target per uguagliare la profondità source. Source e target possono avere numeri di blocchi diversi.
+Non usare la differenza tra hidden state di layer consecutivi come sostituto di delta_A_blocks.
+
+Il regime source è linearizzato:
+delta_f_A(x) = J_A0(x) (theta_ft - theta_0).
+
+Ogni componente source usa lo stesso JVP, limitando la variazione dei parametri al relativo blocco. Se le feature sono già in cache, leggere quelle originali.
+
+3. SUPPORT SET
+
+I valori few-shot indicano esempi per classe.
+
+Per selezionare il support set della ridge:
+
+    generator = torch.Generator().manual_seed(seed)
+    selected = []
+    for class_id in range(int(local_labels.max()) + 1):
+        indices = torch.where(local_labels == class_id)[0]
+        if len(indices) < shots:
+            raise ValueError("Support examples insufficienti")
+        selected.append(
+            indices[torch.randperm(len(indices), generator=generator)[:shots]]
+        )
+    selected = torch.cat(selected)
+
+Usare un unico generatore per l'intero ciclo delle classi. Non sostituirlo con NumPy o random.sample.
+Nel testo usare le etichette locali contigue per il campionamento, distinguendole dagli ID delle classi nella testa.
+Tutte le righe delle cache source e target devono corrispondere agli stessi esempi nello stesso ordine.
+
+4. STAGE 1 ESATTO
+
+Eseguire i calcoli sui tensori CPU in float64, come specificato qui.
+
+    FA = features_A[selected].double()
+    DA = delta_A[selected].double()
+    FB = features_B[selected].double()
+    WA = source_head_weight.double()  # [C, D_A]
+    WB = target_head_weight.double()  # [C, D_B]
+
+Costruire il residuo nei logits:
+
+    E = (FA + DA) @ WA.T - FB @ WB.T
+
+Lo Stage 1 usa solo i pesi delle teste, ignorando i bias.
+
+Usare:
+stage1_regularization_mode = "transported"
+stage1_lambda = 1.0
+stage1_energy_threshold = 0.99
+
+Calcolare la pseudoinversa troncata di DA:
+
+    U, s, Vh = torch.linalg.svd(DA, full_matrices=False)
+    tol = max(DA.shape) * torch.finfo(DA.dtype).eps * float(s[0])
+    rank = int((s > tol).sum())
+    if rank == 0:
+        raise ValueError("Delta source di rango nullo")
+    cumulative = torch.cumsum(s[:rank], dim=0) / s[:rank].sum()
+    q = min(int((cumulative < 0.99).sum()) + 1, rank)
+    DA_pinv = Vh[:q].T @ torch.diag(1.0 / s[:q]) @ U[:, :q].T
+    R = (DA_pinv @ E / (1.0 + stage1_lambda)).T
+
+Attenzione: la soglia 0,99 riguarda la somma dei valori singolari, non la somma dei loro quadrati.
+
+Calcolare:
+
+    PB = torch.linalg.pinv(WB)
+    T = delta_A_blocks[selected].double() @ R.T @ PB.T
+
+T ha forma [N_support, K, D_B].
+Usare la stessa matrice globale R per trasformare ogni componente source. Non fittare una diversa trasformazione Stage 1 per ogni blocco.
+
+5. STAGE 2: UNA SOLA RIDGE
+
+Ordinare le feature target per ID del blocco, includendo la feature finale.
+Per ciascun blocco b, selezionare prima le righe del support set e convertire in float64:
+
+    Hb = features_B_blocks[b][selected].double()
+
+Calcolare una scala scalare per blocco:
+
+    scale_b = Hb.square().sum().div(N_support).sqrt().clamp_min(1e-12)
+
+Non centrare le feature e non standardizzare ogni coordinata.
+
+Costruire:
+
+    X = torch.cat([Hb / scale_b for ogni blocco in ordine], dim=1)
+    Y = T.reshape(N_support, K * D_B)
+
+La prima riga è pseudocodice: concatenare i blocchi in ordine crescente di ID.
+L'ordine dell'output è blocco source prima, coordinate della feature dopo.
+
+Fittare un unico sistema ridge, senza intercetta:
+
+    min_W ||XW - Y||_F^2 + lambda ||W||_F^2
+
+Usare:
+ridge_lambda = 1.0
+regularization_scaling = "none"
+
+Non dividere la loss per N introducendo implicitamente una diversa regolarizzazione.
+
+Implementare la soluzione come specificato qui:
+
+    N, P = X.shape
+    if N <= P:
+        W = X.T @ torch.linalg.solve(
+            X @ X.T + ridge_lambda * torch.eye(N, dtype=X.dtype),
+            Y,
+        )
+    else:
+        W = torch.linalg.solve(
+            X.T @ X + ridge_lambda * torch.eye(P, dtype=X.dtype),
+            X.T @ Y,
+        )
+
+Non usare ottimizzazione iterativa, fit separati per blocco, residual chaining o MLP.
+
+L'implementazione originale suddivide W per righe corrispondenti agli input e incorpora 1 / scale_b nei coefficienti. Questo permette di applicarli alle feature grezze senza concatenare nuovamente tutti gli input.
+
+6. INFERENZA
+
+La predizione deve restare accessibile sia separata sia aggregata:
+
+    flat_prediction = X_scaled @ W
+    block_prediction = flat_prediction.reshape(batch_size, K, D_B)
+    correction = block_prediction.sum(dim=1)
+
+La somma è obbligatoria: non fare la media.
+Applicare:
+
+    corrected_feature = final_target_feature + alpha * correction
+
+con:
+alpha = 1.0
+alpha_search = false
+
+Convertire la correzione aggregata al dtype e al device della feature finale prima di applicarla.
+
+Esporre:
+block_correction_fn(activations) -> [batch, K, D_B]
+correction_fn(activations)       -> [batch, D_B]
+joint_block_info                -> dimensioni, scale, lambda, aggregation="sum"
+
+7. VISION
+
+Transfer:
+ViT-B-16 / datacomp_xl_s13b_b90k -> ViT-B-16 / laion2b_s34b_b88k
+ViT-B-16 / datacomp_xl_s13b_b90k -> ViT-L-14 / datacomp_xl_s13b_b90k
+
+Usare feature dei blocchi residuali transformer, con mean pooling sui token, e aggiungere la feature visuale finale normalizzata L2.
+La normalizzazione L2 della feature finale avviene anche nel percorso source linearizzato. Non applicarla indiscriminatamente alle feature intermedie.
+
+Le teste vision sono CLIP zero-shot. Se disponibili sulla macchina di destinazione, usare head_A.pt e head_B.pt corrispondenti alle feature. Le righe sono nell'ordine delle classi. Se non sono disponibili, costruire la testa codificando i nomi delle classi con lo stesso modello CLIP, con gli stessi nomi e lo stesso insieme di template usati per produrre le feature. Questa specifica non include l'elenco completo di quei template: non inventarlo dichiarando riproduzione esatta. Chiedere nomi/template originali oppure dichiarare esplicitamente che si sta eseguendo una nuova estrazione e non la replica numerica delle tabelle.
+
+Cache originali da trasferire e rimappare sulla nuova macchina:
+
+/work/intesasanpaolo_phd/merge-and-rebase/features/linear_feature/ViT-B-16_datacomp_xl_s13b_b90k_to_ViT-B-16_laion2b_s34b_b88k
+
+/work/intesasanpaolo_phd/merge-and-rebase/features/linear_feature/ViT-B-16_datacomp_xl_s13b_b90k_to_ViT-L-14_datacomp_xl_s13b_b90k
+
+Eccezione: SVHN per ViT-B -> ViT-L:
+
+/work/intesasanpaolo_phd/merge-and-rebase/features/steer_svhn96_source_only/ViT-B-16_datacomp_xl_s13b_b90k_to_ViT-L-14_datacomp_xl_s13b_b90k
+
+Dentro ogni coppia:
+<dataset>/linear/train/
+<dataset>/linear/test/
+
+Per MNIST e SVHN il support pool è:
+<dataset>/linear/train_50perclass/
+
+Questo pool deriva da 50 esempi per classe selezionati con seed fisso 0; la selezione few-shot successiva usa il seed dell'esperimento.
+
+Per SVHN ViT-B -> ViT-L:
+- source: resize a 96, padding alla dimensione di input, nessuna augmentation;
+- target: preprocessing CLIP originale.
+
+Per gli altri casi conservare il preprocessing associato alle cache presenti: dimensione input, resize, crop, normalizzazione CLIP e geometria delle immagini devono coincidere. Non dedurre questi dettagli dal solo nome del backbone. Se mancano metadati sufficienti, usare valutazione sulle feature già in cache per evitare una nuova estrazione incoerente; non dichiararla verifica live.
+
+8. TESTO: ATTENTION SEGMENTS
+
+Transfer:
+google-t5/t5-base -> google-t5/t5-large
+google-t5/t5-base -> FacebookAI/roberta-base
+
+Usare wrapper encoder-only con masked mean pooling finale e testa lineare, sia per T5 sia per RoBERTa.
+Non usare T5 encoder-decoder. Non sostituire il wrapper RoBERTa con la testa standard sul primo token o con un layer dense casuale.
+
+Le feature intermedie sono gli input della proiezione di output della self-attention:
+T5:      layer.0.SelfAttention.o
+RoBERTa: attention.output.dense
+
+Catturarli con un forward pre-hook.
+Per ogni blocco costruire:
+[premise_mean ; hypothesis_mean ; global_mean]
+
+Le due frasi sono elaborate insieme nello stesso forward:
+
+    tokenizer(
+        premises,
+        hypotheses,
+        truncation=True,
+        max_length=256,
+    )
+
+Non aggiungere template "premise:" o "hypothesis:".
+
+Segmentazione:
+T5:      premise </s> hypothesis </s>
+RoBERTa: <s> premise </s></s> hypothesis </s>
+
+- T5: separatore composto da un EOS.
+- RoBERTa: separatore composto da due EOS; escludere BOS dalla premise.
+- Medie premise/hypothesis: escludere separatori e padding.
+- Media globale: includere tutti i token con attention mask valida, anche quelli speciali.
+- Se mancano i separatori necessari, sollevare un errore.
+
+Aggiungere alle feature dei blocchi anche la feature finale globale originale del target. La testa legge questa feature globale, non una feature finale triplicata.
+
+Leggere:
+features_B_blocks_src-attention_pool-mean_segpool.pt
+
+Non usare i file residuali features_B_blocks.pt o le attention senza _segpool.
+
+Radice originale:
+/work/intesasanpaolo_phd/merge-and-rebase/features/text_feature/results/ntk_segment_pooling/feature_cache/
+
+Coppie:
+google-t5__t5-base__encoder_classification_to_google-t5__t5-large__encoder_classification
+google-t5__t5-base__encoder_classification_to_FacebookAI__roberta-base__encoder_classification
+
+Layout:
+<coppia>/<task>/linear/{train,test}/
+
+Caricare dalla stessa directory anche:
+features_A.pt
+delta_A.pt
+delta_A_blocks.pt
+features_B.pt
+y_A.pt
+
+Non normalizzare L2 le feature globali testo utilizzate dallo Stage 1 o corrette prima della testa.
+
+9. TESTE TESTO NEAREST-MEAN
+
+La testa source viene dal checkpoint fine-tuned convertito, non deve essere ricostruita casualmente.
+
+Checkpoint originali:
+/work/intesasanpaolo_phd/merge-and-rebase/checkpoints_t5_converted/t5base_6text_noreg_ntk/<task>/
+
+Preferire il trasferimento delle teste target già salvate per ogni combinazione task/shot/seed. Se devono essere ricostruite, implementare esattamente la seguente procedura, senza richiedere alcuno script preesistente:
+1) Prendere i primi 4000 esempi train validi, o tutti se inferiori.
+2) Selezionare K esempi per classe con il sampler Python descritto qui sotto.
+3) Questa selezione usa Python random.Random(seed).sample, non il generatore PyTorch utilizzato dal support set della ridge.
+4) Estrarre le feature globali target con batch size 8, backbone in eval e dtype fp32.
+5) Convertire le feature estratte in float64 e normalizzarle L2.
+6) Calcolare la media per classe e normalizzarla nuovamente L2.
+7) Usare i centroidi come righe della testa lineare, con bias zero; convertirli nel dtype della testa.
+
+Non assumere che il support set della testa coincida con quello della ridge: i due sampler sono intenzionalmente diversi.
+
+La testa ha tre righe:
+SNLI/MNLI/SICK: [0, 1, 2]
+QNLI/RTE:      [0, 2]
+SciTail:       [0, 1]
+
+Le righe inutilizzate restano nulle e vengono escluse dall'argmax tramite la maschera delle classi.
+
+10. PROTOCOLLO SPERIMENTALE
+
+Vision:
+Cars, DTD, EuroSAT, GTSRB, MNIST, RESISC45, SUN397, SVHN
+shots = [1, 2, 5, 10, 20]
+seeds = [33, 54, 89]
+
+Testo:
+snli, mnli, sick, qnli, rte, scitail
+shots = [200, 300, 500]
+seeds = [33, 54, 89]
+
+Totale: 348 run.
+
+Nel testo:
+max_train_samples = 4000
+max_samples_per_task = 2000
+val_fraction = 0.1
+max_length = 256
+batch_size = 8
+num_workers = 0
+dtype = fp32
+
+La partizione val/test usa seed fisso 0, indipendente dal seed few-shot. Il test valutato è il 90% della porzione di evaluation selezionata: normalmente 1800 esempi nel testo, con eccezioni per dataset più piccoli.
+
+Per riprodurre le tabelle, usare l'accuracy finale per_task_absolute_accuracy dei riepiloghi originali: non confonderla con l'accuracy oracle dello Stage 1, l'accuracy sul support set o i diagnostici sulle cache.
+
+Riportare la media aritmetica sui tre seed e indicare esplicitamente qualsiasi configurazione incompleta.
+
+11. RIPRODUCIBILITÀ E TEST OBBLIGATORI
+
+Prima delle run:
+- Trasferire feature, teste, checkpoint e configurazioni effettive.
+- Verificare hash SHA-256 dei file trasferiti.
+- Preservare ordine degli esempi, label, mapping delle classi e split.
+- Usare le versioni dell'ambiente elencate nella sezione 13 se compatibili con la macchina. Sono le versioni verificate durante la preparazione di questo prompt, non una certificazione dell'ambiente storico di ogni job.
+- Salvare versione delle librerie, configurazione risolta e hash dei tensori per ogni run.
+
+Verificare:
+1) Predizione concatenata uguale alla soluzione ridge di riferimento.
+2) Output separato con forma [N, K, D_B].
+3) Correzione finale uguale alla somma degli output.
+4) Inclusione della componente finale.
+5) Profondità source/target diverse senza raggruppamenti.
+6) Corrispondenza tra attention segments in cache e in inferenza.
+7) Errore esplicito quando mancano delta_A_blocks.
+8) Correzione e logits da cache coerenti con il percorso live.
+
+Controllo matematico aggiuntivo: con input e regolarizzazione condivisi, la somma delle predizioni di questa ridge deve coincidere numericamente con una ridge fittata sulla somma dei target. Questa proprietà non autorizza a eliminare gli output individuali dall'implementazione.
+
+In caso di risultati diversi, confrontare nell'ordine:
+hash dei dati e delle teste
+-> indici del support set
+-> rango SVD mantenuto
+-> matrice Stage 1
+-> target per blocco
+-> scale degli input
+-> predizioni per blocco
+-> somma e logits finali
+
+Non modificare iperparametri o preprocessing per avvicinarsi alle accuracy attese: individuare prima la divergenza rispetto alle formule e ai dati originali.
+
+12. CRITERIO DI COMPLETAMENTO
+
+Consegna:
+- implementazione vision e testo;
+- test;
+- configurazioni e runner equivalenti;
+- mappatura dei percorsi originali sulla nuova macchina;
+- confronto numerico su almeno una configurazione vision e una testo;
+- spiegazione di eventuali differenze residue dovute a dati, ambiente o hardware.
+
+Non dichiarare riproduzione esatta basandoti soltanto sull'uguaglianza delle accuracy arrotondate.
+
+13. AMBIENTE E DATI: NESSUN CODICE ESTERNO RICHIESTO
+
+Versioni verificate durante la preparazione del prompt:
+Python: usare una versione compatibile con le dipendenze (l'ambiente locale usa Python 3.12).
+PyTorch 2.11.0+cu128
+TorchVision 0.26.0+cu128
+NumPy 2.4.2
+Transformers 5.0.0
+Datasets 5.0.1
+open_clip_torch 3.2.0
+safetensors 0.7.0
+huggingface_hub 1.4.0
+tokenizers 0.22.2
+Pillow 12.1.0
+PyArrow 25.0.1
+
+Non richiedere l'archivio del codice o il vecchio repository: non verranno forniti.
+I percorsi assoluti descritti sopra sono identificatori dei dati sulla macchina originale, non la garanzia che siano montati sulla nuova macchina. Cerca cache e checkpoint equivalenti localmente e chiedi soltanto i percorsi o i dati mancanti quando necessario.
+
+La disponibilità delle feature e delle teste è distinta da quella del codice. Il prompt permette di reimplementare l'algoritmo; da solo non contiene i valori numerici di checkpoint, feature o teste. Se sulla nuova macchina non ci sono questi dati, dichiaralo e non promettere le medesime accuracy. Non scaricare checkpoint fine-tuned diversi al posto di quelli originali.
+
+Mettere dataset Hugging Face, download temporanei e risultati su uno storage capiente configurabile. Nella macchina originale la cache dataset funzionante è /work/horizon_nextarc/bcalderara/hf_cache. Non usare automaticamente la home.
+
+14. DETTAGLI AUTOSUFFICIENTI PER ESTRAZIONE E VALUTAZIONE
+
+Partizione source vision ViT:
+- transformer.resblocks.i.* appartiene al blocco i;
+- class_embedding, positional_embedding, conv1.weight, ln_pre.weight e ln_pre.bias appartengono al blocco 0;
+- proj, ln_post.weight e ln_post.bias appartengono alla componente finale;
+- su parametri inattesi fermarsi e chiarire la partizione.
+
+Partizione source testo encoder-only:
+- i parametri dei blocchi encoder.block.i o encoder.layer.i appartengono al blocco i;
+- shared, embed_tokens, embeddings e altri parametri di embedding appartengono al blocco 0;
+- le normalizzazioni finali e gli altri parametri fuori dai blocchi appartengono alla componente finale;
+- rimuovere temporaneamente la testa lineare dalla funzione di estrazione: i parametri della testa non partecipano al JVP.
+
+Per rigenerare delta_A e delta_A_blocks, definire f(theta, x) come la feature consumata dalla testa: normalizzata L2 in vision e non normalizzata nel testo. In eval mode, con dropout disabilitato, usare torch.func.functional_call e torch.func.jvp attorno a theta_0. Calcolare J(theta_0) @ delta_theta per il delta completo e J(theta_0) @ delta_theta_k per ciascuna maschera di blocco. Non linearizzare attorno al checkpoint fine-tuned e non sostituire il JVP con un forward nonlineare al checkpoint fine-tuned. Controllare numericamente che la somma dei delta per blocco ricostruisca quello completo, ammettendo gli errori numerici della precisione fp32.
+
+Wrapper T5 target/source:
+T5EncoderModel -> masked_mean(last_hidden_state, attention_mask) -> nn.Linear(D, 3).
+Wrapper RoBERTa target:
+RobertaModel(add_pooling_layer=False) -> masked_mean(last_hidden_state, attention_mask) -> nn.Linear(D, 3).
+Non costruire un decoder T5. Non inserire dense, tanh o dropout di una testa di classificazione standard.
+Masked mean = somma(hidden * mask) / max(somma(mask), 1), con mask trasferita al device e dtype degli hidden state.
+
+Maschere segments esatte:
+    is_eos = input_ids == eos_token_id
+    cumulative_eos = is_eos.cumsum(dim=1)
+    real = attention_mask.bool()
+    if roberta:
+        real = real & (input_ids != bos_token_id)
+    premise_mask = (cumulative_eos == 0) & real
+    hypothesis_mask = (cumulative_eos == separator_eos) & (~is_eos) & real
+separator_eos = 1 per T5, 2 per RoBERTa.
+La global_mean usa attention_mask originale, senza escludere BOS o EOS.
+Verificare almeno separator_eos+1 EOS per ogni riga.
+
+Sampler nearest-mean autosufficiente:
+    by_class = {}
+    for i, label in enumerate(local_labels):
+        by_class.setdefault(int(label), []).append(i)
+    rng = random.Random(seed)
+    chosen = []
+    for label in sorted(by_class):
+        indices = by_class[label]
+        if len(indices) < shots:
+            raise ValueError("Support insufficiente per nearest-mean")
+        chosen.extend(indices if len(indices) == shots else rng.sample(indices, shots))
+
+Caricare prima i primi 4000 esempi train validi e solo dopo applicare questo sampler. Usare lo stesso ordine del dataset della cache.
+Centroidi:
+    normalized = torch.nn.functional.normalize(features.double(), dim=-1)
+    centroid_c = torch.nn.functional.normalize(normalized[labels == c].mean(0), dim=-1)
+Nessun aggiornamento del backbone e nessuna ottimizzazione della testa.
+
+Ordine label locale: SNLI/MNLI/SICK = entailment, neutral, contradiction; QNLI/RTE = entailment, contradiction; SciTail = entailment, neutral. Usare una mappatura esplicita dalle label originali del dataset, senza assumere che tutti i dataset condividano gli stessi ID.
+
+Dataset testo e split di evaluation:
+- SNLI: stanfordnlp/snli, train/test;
+- MNLI: nyu-mll/glue, config mnli, train/validation_matched;
+- SICK: yangwang825/sick, train/test;
+- QNLI: nyu-mll/glue, config qnli, train/validation;
+- RTE: nyu-mll/glue, config rte, train/validation;
+- SciTail: allenai/scitail, config tsv_format, train/test.
+Scartare esempi con etichette non valide prima di applicare i limiti numerici.
+QNLI usa question come premise e sentence come hypothesis.
+Per SICK e SciTail utilizzare i campi delle due frasi nel loro ordine naturale; non invertirli.
+I test GLUE pubblici senza label non sono utilizzabili: le validation indicate sostituiscono il test.
+
+Partizione evaluation testo esatta: selezionare prima i primi 2000 esempi validi dello split indicato, o tutti se inferiori. Eseguire torch.randperm(M, generator=torch.Generator().manual_seed(0)). Calcolare n_val = int(round(0.1*M)). La validation usa gli indici perm[:n_val] ordinati; il test usa perm[n_val:] ordinati. La selezione train non usa questa partizione.
+
+Per la vision, la partizione deve coincidere con quella delle cache; non ricavare una nuova partizione test con un seed dell'esperimento. Se non è possibile verificare l'identità delle righe, valutare direttamente i tensori test già disponibili.
+
+Valutazione sulle cache:
+- calcolare le predizioni di Stage 2 sui blocchi test, senza usare delta_A test per predire;
+- delta_A test e delta_A_blocks test possono essere usati solo per diagnostici oracle o confronto dei target, non per l'accuracy operativa;
+- testo: logits = (features_B + correction) @ W_B.T + bias_B; mascherare le classi non usate dal task prima di argmax;
+- vision: normalizzare L2 features_B + correction prima di moltiplicare per la testa CLIP; mantenere lo stesso logit scale positivo se si riproducono anche i logits;
+- la testa target rimane quella fissata prima dello Stage 1;
+- non aggiornare i centroidi dopo aver applicato la correzione.
+
+Nei controlli cache/live, confrontare un batch con l'encoder target: feature globale e attention segments devono coincidere con le corrispondenti righe della cache. Controllare anche etichette, numero di esempi e numero dei blocchi. Non rigenerare silenziosamente le feature se un controllo fallisce.
+
+15. NUCLEO NUMERICO COMPLETO IN PYTORCH
+
+Il seguente codice è incluso nel prompt per eliminare dipendenze da un vecchio repository. Riceve già i tensori e gli indici del support set. Conservare il calcolo float64 CPU del fit e la somma degli output.
+
+import torch
+
+
+def fit_joint_block_ridge(FA, DA, DA_blocks, FB, B_blocks, WA, WB,
+                          selected, stage1_lambda=1.0, ridge_lambda=1.0):
+    if stage1_lambda < 0 or ridge_lambda <= 0:
+        raise ValueError("Regolarizzazione non valida")
+    selected = torch.as_tensor(selected, dtype=torch.long, device="cpu")
+    if selected.numel() == 0:
+        raise ValueError("Support set vuoto")
+    # Convertire solo le righe necessarie, prima del cast a float64.
+    a = FA.cpu()[selected].double()
+    d = DA.cpu()[selected].double()
+    b = FB.cpu()[selected].double()
+    db = DA_blocks.cpu()[selected].double()
+    wa, wb = WA.cpu().double(), WB.cpu().double()
+    if db.ndim != 3 or db.shape[-1] != d.shape[-1]:
+        raise ValueError("Target source per blocco non validi")
+    error = (a + d) @ wa.T - b @ wb.T
+    u, singular, vh = torch.linalg.svd(d, full_matrices=False)
+    tol = max(d.shape) * torch.finfo(d.dtype).eps * float(singular[0])
+    rank = int((singular > tol).sum())
+    if rank == 0:
+        raise ValueError("Delta source di rango nullo")
+    fraction = singular[:rank].cumsum(0) / singular[:rank].sum()
+    kept = min(int((fraction < 0.99).sum()) + 1, rank)
+    inverse = vh[:kept].T @ torch.diag(1.0 / singular[:kept]) @ u[:, :kept].T
+    r = (inverse @ error / (1.0 + stage1_lambda)).T
+    targets = db @ r.T @ torch.linalg.pinv(wb).T
+    n, k, output_width = targets.shape
+    ids = sorted(B_blocks)
+    if ids != list(range(len(ids))) or not ids:
+        raise ValueError("ID dei blocchi input non validi")
+    blocks = [B_blocks[i].cpu()[selected].double() for i in ids]
+    if any(h.ndim != 2 or h.shape[0] != n for h in blocks):
+        raise ValueError("Forma dei blocchi input non valida")
+    scales = [float(h.square().sum().div(n).sqrt().clamp_min(1e-12))
+              for h in blocks]
+    x = torch.cat([h / scale for h, scale in zip(blocks, scales)], dim=1)
+    y = targets.reshape(n, k * output_width)
+    if n <= x.shape[1]:
+        weight = x.T @ torch.linalg.solve(
+            x @ x.T + ridge_lambda * torch.eye(n, dtype=x.dtype), y)
+    else:
+        weight = torch.linalg.solve(
+            x.T @ x + ridge_lambda * torch.eye(x.shape[1], dtype=x.dtype),
+            x.T @ y)
+    coefficients = []
+    offset = 0
+    for h, scale in zip(blocks, scales):
+        width = h.shape[1]
+        coefficients.append(weight[offset:offset+width] / scale)
+        offset += width
+    return {
+        "coefficients": coefficients,
+        "num_output_blocks": k,
+        "output_block_dim": output_width,
+        "block_scales": scales,
+        "stage1_map": r,
+        "stage1_kept_rank": kept,
+        "stage1_rank": rank,
+        "aggregation": "sum",
+    }
+
+
+def predict_joint_block_ridge(state, B_blocks):
+    flat = None
+    for i, coefficient in enumerate(state["coefficients"]):
+        h = B_blocks[i].to(device=coefficient.device, dtype=coefficient.dtype)
+        term = h @ coefficient
+        flat = term if flat is None else flat + term
+    separate = flat.reshape(flat.shape[0], state["num_output_blocks"],
+                            state["output_block_dim"])
+    return separate, separate.sum(dim=1)
+
+
+# B_blocks include già la feature finale come ultima voce.
+# Nel testo i blocchi intermedi sono attention segments, non residuali.
+# In inferenza:
+# separate, correction = predict_joint_block_ridge(state, B_blocks_test)
+# corrected = FB_test + correction.to(dtype=FB_test.dtype, device=FB_test.device)
+# Passare corrected alla testa fissa, con normalizzazione finale solo in vision.
+
+Non usare il codice del nucleo per sostituire i controlli su dati, label, input pooling e teste: fanno parte dell'algoritmo riproducibile tanto quanto la soluzione ridge.

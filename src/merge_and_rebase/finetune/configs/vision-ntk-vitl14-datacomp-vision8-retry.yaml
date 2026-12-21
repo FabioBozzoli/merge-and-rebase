@@ -1,0 +1,56 @@
+common:
+  seed: 42
+  deterministic: false
+  device: cuda
+  dtype: fp32
+  backbone:
+    name: openclip
+    clip_model: ViT-L-14
+    clip_pretrained: datacomp_xl_s13b_b90k
+  data:
+    batch_size: 16
+    num_workers: 6
+    val_fraction: 0.1
+    pin_memory: true
+  train:
+    epochs: null
+    optimizer:
+      name: adamw
+    lr: 1.0e-05
+    weight_decay: 0.1
+    accumulate_grad_batches: 8
+    lr_scheduler:
+      name: cosine
+      warmup_steps: 200
+    grad_clip_norm: 1.0
+    early_stopping: false
+    early_stopping_patience: 1000
+  strategy:
+    name: full
+    forward_mode: linearized_ntk
+    forward_mode_params:
+      linearized_feature_normalization: true
+    params: {}
+  output:
+    save_format: full
+    out_dir: /work/horizon_nextarc/bcalderara/ntk_vitl14_datacomp_vision8/retry_20261130
+    save_last_epoch: true
+  logging:
+    use_wandb: false
+    project: null
+    entity: null
+    tags: []
+    mode: online
+    local_log_dir: null
+    log_every_n_steps: 50
+    run_name: null
+datasets_order:
+- Cars
+- SVHN
+datasets:
+  Cars:
+    train:
+      epochs: 35
+  SVHN:
+    train:
+      epochs: 4

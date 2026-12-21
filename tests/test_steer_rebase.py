@@ -1055,3 +1055,43 @@ def test_steer_block_ridge_diagnostics_flag_is_opt_in(tmp_path) -> None:
     assert len(prof["train"]["local"]) == len(prof["test"]["cumulative"]) == 4  # 3 residual blocks + output
     assert len(prof["train"]["logit_cumulative"]) == len(prof["test"]["logit_local"]) == 4
     assert off["diagnostics"]["stage2_test_acc"] == on["diagnostics"]["stage2_test_acc"]
+
+
+def test_prepare_without_evaluation_skips_test_and_accuracy_but_preserves_correction(tmp_path, monkeypatch):
+    torch.manual_seed(71)
+    clfs = _tiny_steer_models()
+    loaders = _tiny_loaders()
+    params = dict(feature_regime='linear', stage_2_strategy='block_ridge', block_group_strategy='concat',
+                  block_ridge_mode='smoothed_residual', rho=.9, ridge_lambda=.1)
+    reference = _prepare_tiny_steer(tmp_path, clfs, task='NoEval', loaders=loaders, **params)
+    inputs = torch.randn(3, 3, 16, 16)
+    with steer_correction_context(clfs[2], reference):
+        expected = clfs[2](inputs)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Evaluation must not run')
+
+    monkeypatch.setattr(steer_mod, '_accuracy', forbidden)
+    original_load = steer_mod._load_or_compute_split
+    original_collect = steer_mod._collect_linear_split
+    splits, extractions = [], []
+    def load(**kwargs):
+        splits.append(kwargs['split'])
+        assert kwargs['split'] != 'test'
+        return original_load(**kwargs)
+    def collect(**kwargs):
+        extractions.append(1)
+        return original_collect(**kwargs)
+    monkeypatch.setattr(steer_mod, '_load_or_compute_split', load)
+    monkeypatch.setattr(steer_mod, '_collect_linear_split', collect)
+    # Cold run recomputes only train; cached run must not extract anything.
+    for cold in [True, False]:
+        before = len(extractions)
+        prepared = _prepare_tiny_steer(tmp_path, clfs, task='NoEval', loaders=loaders,
+                                      evaluation_enabled=False, force_recompute_features=cold, **params)
+        assert all(prepared['diagnostics'][key] is None for key in ['stage0_test_acc', 'stage1_test_acc', 'stage2_test_acc'])
+        with steer_correction_context(clfs[2], prepared):
+            actual = clfs[2](inputs)
+        torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
+        assert len(extractions) - before == int(cold)
+    assert splits == ['train', 'train']

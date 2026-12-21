@@ -6,7 +6,7 @@ weight-space task-vector delta. It learns, from a tiny few-shot support set, a
 correction to the target model B's pooled visual feature that makes B behave
 like a fine-tuned source model A, without ever touching B's weights. Only
 ``global_ridge`` is a pure linear map on B's final feature (foldable into a
-weight delta); ``global_mlp`` (nonlinear), ``block_ridge`` and ``concat_ridge``
+weight delta); ``global_mlp`` (nonlinear), ``block_ridge``, ``concat_ridge`` and ``joint_block_ridge``
 (built from B's *intermediate* per-block activations; the latter is one ridge
 on their concatenation) cannot be expressed as a weight delta
 under any approximation. So this method does not implement the ``transport()``
@@ -447,6 +447,47 @@ def _fit_concat_ridge(
         offset += width
     info = {"input_dim": int(features.shape[1]), "block_scales": scales, "effective_lambda": effective_regularization}
     return coefficients, info
+
+
+def _fit_joint_block_ridge(
+    blocks_train: Mapping[int, torch.Tensor],
+    block_targets: torch.Tensor,
+    *,
+    regularization: float,
+    regularization_scaling: str = "none",
+) -> tuple[list[torch.Tensor], dict[str, Any]]:
+    """One ridge: concatenated target features -> concatenated Stage-1 block residuals.
+
+    Output columns are ordered source block first, then target feature coordinate.
+    The trailing source output component is retained just like the transformer blocks.
+    Input scaling and the solve are shared with concat_ridge; no layer pairing is needed.
+    """
+    if block_targets.ndim != 3 or min(block_targets.shape) < 1:
+        raise ValueError("joint_block_ridge expects nonempty targets [N, K, D_B]")
+    n, count, width = block_targets.shape
+    if not blocks_train or any(v.ndim != 2 or v.shape[0] != n for v in blocks_train.values()):
+        raise ValueError("joint_block_ridge input blocks must be matrices with N rows")
+    coefficients, info = _fit_concat_ridge(
+        blocks_train, block_targets.reshape(n, count * width),
+        regularization=regularization, regularization_scaling=regularization_scaling,
+    )
+    return coefficients, {**info, "num_output_blocks": count, "output_block_dim": width,
+                          "output_dim": count * width, "aggregation": "sum"}
+
+
+def _predict_joint_block_ridge(
+    coefficients: Sequence[torch.Tensor],
+    blocks: Mapping[int, torch.Tensor],
+    *,
+    num_output_blocks: int,
+    output_block_dim: int,
+) -> torch.Tensor:
+    """Return separate predictions [N, K, D_B]; callers explicitly sum axis 1."""
+    flat = None
+    for b, coefficient in enumerate(coefficients):
+        contribution = blocks[b].to(device=coefficient.device, dtype=coefficient.dtype) @ coefficient
+        flat = contribution if flat is None else flat + contribution
+    return flat.reshape(flat.shape[0], num_output_blocks, output_block_dim)
 
 
 def _group_blocks_concat(blocks: Mapping[int, torch.Tensor], num_groups: int) -> dict[int, torch.Tensor]:
@@ -1589,6 +1630,7 @@ class SteerRebase:
         rho: float = 0.9,
         block_ridge_lambda_scaling: str = "none",
         block_ridge_diagnostics: bool = False,
+        evaluation_enabled: bool = True,
         mlp_hidden_dim: int = 1024,
         mlp_epochs: int = 100,
         target_blocks_cache_dir: str | None = None,
@@ -1600,8 +1642,10 @@ class SteerRebase:
         del kwargs
         if feature_regime not in {"standard", "linear"}:
             raise ValueError("steer feature_regime must be 'standard' or 'linear'")
-        if stage_2_strategy not in {"global_ridge", "global_mlp", "block_ridge", "concat_ridge"}:
-            raise ValueError("steer stage_2_strategy must be one of: global_ridge, global_mlp, block_ridge, concat_ridge")
+        if stage_2_strategy not in {"global_ridge", "global_mlp", "block_ridge", "concat_ridge", "joint_block_ridge"}:
+            raise ValueError("steer stage_2_strategy must be one of: global_ridge, global_mlp, block_ridge, concat_ridge, joint_block_ridge")
+        if stage_2_strategy == "joint_block_ridge" and feature_regime != "linear":
+            raise ValueError("steer joint_block_ridge requires feature_regime='linear'")
         if stage_2_strategy == "block_ridge" and feature_regime != "linear":
             raise ValueError("steer block_ridge requires feature_regime='linear' (per-block deltas are linear-only).")
         if block_granularity not in _BLOCK_GRANULARITIES:
@@ -1619,11 +1663,11 @@ class SteerRebase:
 
         dev = torch.device(device if (device == "cpu" or torch.cuda.is_available()) else "cpu")
         log_prefix = "[steer]"
-        # block_ridge needs A's per-block deltas and B's block activations;
+        # block_ridge and joint_block_ridge need A's per-block deltas and B's activations;
         # concat_ridge only B's block activations (so it also runs in the
         # standard regime).
-        need_source_blocks = stage_2_strategy == "block_ridge"
-        need_target_blocks = stage_2_strategy in {"block_ridge", "concat_ridge"}
+        need_source_blocks = stage_2_strategy in {"block_ridge", "joint_block_ridge"}
+        need_target_blocks = stage_2_strategy in {"block_ridge", "concat_ridge", "joint_block_ridge"}
         # Only strategies reading B's blocks see token-pooled activations; every
         # other strategy shares the mean-pooled cache, whose tensors are identical for it.
         cache_pooling = token_pooling if need_target_blocks else "mean"
@@ -1838,24 +1882,28 @@ class SteerRebase:
             block_granularity=block_granularity,
             token_pooling=cache_pooling,
         )
-        test_data = _load_or_compute_split(
-            feature_cache_dir=feature_cache_dir,
-            source_tag=source_tag,
-            target_tag=target_tag,
-            task=task,
-            feature_regime=feature_regime,
-            split="test",
-            force_recompute_features=force_recompute_features,
-            need_source_blocks=need_source_blocks,
-            need_target_blocks=load_target_blocks,
-            compute_fn=lambda: _compute("test", "test"),
-            verbose=verbose,
-            block_granularity=block_granularity,
-            token_pooling=cache_pooling,
-        )
+        test_data = None
+        if evaluation_enabled:
+            test_data = _load_or_compute_split(
+                feature_cache_dir=feature_cache_dir,
+                source_tag=source_tag,
+                target_tag=target_tag,
+                task=task,
+                feature_regime=feature_regime,
+                split="test",
+                force_recompute_features=force_recompute_features,
+                need_source_blocks=need_source_blocks,
+                need_target_blocks=load_target_blocks,
+                compute_fn=lambda: _compute("test", "test"),
+                verbose=verbose,
+                block_granularity=block_granularity,
+                token_pooling=cache_pooling,
+            )
 
         if external_target_blocks:
             for split_name, data in ((train_split, train_data), ("test", test_data)):
+                if data is None:
+                    continue
                 _attach_external_target_blocks(
                     data,
                     _cache_split_dir(
@@ -1875,9 +1923,10 @@ class SteerRebase:
         delta_a = train_data["delta_A"].double()
         f_b = train_data["features_B"].double()
         train_labels = train_data["y_A"].long()
-        delta_a_test = test_data["delta_A"].double()
-        f_b_test = test_data["features_B"].double()
-        test_labels = test_data["y_A"].long()
+        if evaluation_enabled:
+            delta_a_test = test_data["delta_A"].double()
+            f_b_test = test_data["features_B"].double()
+            test_labels = test_data["y_A"].long()
 
         if few_shot is not None:
             selected = _few_shot(train_labels, few_shot, seed)
@@ -1897,8 +1946,10 @@ class SteerRebase:
         )
         p_b = torch.linalg.pinv(w_b)
         train_target = delta_a[selected] @ logit_map.T @ p_b.T
-        test_target = delta_a_test @ logit_map.T @ p_b.T
-        stage1_test_acc = _accuracy(f_b_test + test_target, w_b, test_labels)
+        stage1_test_acc = None
+        if evaluation_enabled:
+            test_target = delta_a_test @ logit_map.T @ p_b.T
+            stage1_test_acc = _accuracy(f_b_test + test_target, w_b, test_labels)
         if verbose:
             if stage1_regularization_mode == "transported":
                 print(
@@ -1911,7 +1962,8 @@ class SteerRebase:
                     f"{log_prefix} prepare: stage1 standard ridge regularization; "
                     f"numerical rank {stage1_rank}"
                 )
-            print(f"{log_prefix} prepare: stage1 oracle test acc = {stage1_test_acc:.4f} (uses A's delta at test time; diagnostic only)")
+            if evaluation_enabled:
+                print(f"{log_prefix} prepare: stage1 oracle test acc = {stage1_test_acc:.4f} (uses A's delta at test time; diagnostic only)")
 
         num_source_blocks = None
         block_group_size = None
@@ -1971,6 +2023,31 @@ class SteerRebase:
                     contribution = activations["blocks"][block_id].to(coefficient.device).double() @ coefficient
                     out = contribution if out is None else out + contribution
                 return out.to(dtype=activations["global"].dtype, device=activations["global"].device)
+
+        elif stage_2_strategy == "joint_block_ridge":
+            if "delta_A_blocks" not in train_data:
+                raise ValueError("joint_block_ridge requires delta_A_blocks; no global-target fallback")
+            block_targets = train_data["delta_A_blocks"][selected].double() @ logit_map.T @ p_b.T
+            num_source_blocks = int(block_targets.shape[1])
+            fitted, joint_info = _fit_joint_block_ridge(
+                {int(b): v[selected].double() for b, v in train_data["features_B_blocks"].items()},
+                block_targets, regularization=ridge_lambda, regularization_scaling=block_ridge_lambda_scaling
+            )
+            coefficients = [c.to(dev) for c in fitted]
+
+            def block_correction_fn(activations, *, _coefficients=coefficients, _info=joint_info):
+                return _predict_joint_block_ridge(
+                    _coefficients, activations["blocks"],
+                    num_output_blocks=_info["num_output_blocks"], output_block_dim=_info["output_block_dim"],
+                )
+
+            def correction_fn(activations, *, _predict=block_correction_fn):
+                out = _predict(activations).sum(dim=1)
+                global_act = activations["global"]
+                return out.to(dtype=global_act.dtype, device=global_act.device)
+
+            if verbose:
+                print(f"{log_prefix} joint_block_ridge: {joint_info}")
 
         else:  # block_ridge
             delta_a_blocks_train = train_data["delta_A_blocks"].double()
@@ -2046,7 +2123,7 @@ class SteerRebase:
                 )
             ]
 
-            if block_ridge_diagnostics:
+            if block_ridge_diagnostics and evaluation_enabled:
                 if block_granularity != "residual" or block_group_size != 1 or "delta_A_blocks" not in test_data:
                     print(f"{log_prefix} block_ridge_diagnostics skipped: needs residual granularity, 1:1 blocks, cached test deltas.")
                 else:
@@ -2110,30 +2187,34 @@ class SteerRebase:
         # by vision_rebase.py instead goes through the live eval path
         # (activation hooks + alpha sweep), so comparing the two isolates a
         # Stage 1/2 problem from a live-integration problem.
-        cached_test_activations: dict[str, Any] = {"global": f_b_test}
-        if need_target_blocks:
-            # Left in the cached dtype: every correction_fn upcasts per block itself.
-            cached_test_activations["blocks"] = dict(test_data["features_B_blocks"])
-        stage2_test_acc = _accuracy(f_b_test + correction_fn(cached_test_activations), w_b, test_labels)
-        # Uncorrected zero-shot accuracy of B in cached-tensor space. This must
-        # match the target_zeroshot baseline vision_rebase.py measures with a
-        # live forward pass; a material gap means the cached features/head do
-        # not come from the model being evaluated (e.g. a cache built with the
-        # source/target assignment swapped), which invalidates any comparison
-        # between the cached-space diagnostics and the live "rebased" column.
-        stage0_test_acc = _accuracy(f_b_test, w_b, test_labels)
-        if verbose:
-            print(
-                f"{log_prefix} prepare: cached-space B zero-shot test acc = {stage0_test_acc:.4f} "
-                f"(compare with the target_zeroshot baseline below -- they should match)"
-            )
-            print(
-                f"{log_prefix} prepare: stage2 ({stage_2_strategy}) cached test acc = {stage2_test_acc:.4f} "
-                f"(predicted from B's cached features, no alpha -- matches run.py's reported metric)"
-            )
+        stage0_test_acc = stage2_test_acc = None
+        if evaluation_enabled:
+            cached_test_activations: dict[str, Any] = {"global": f_b_test}
+            if need_target_blocks:
+                # Left in the cached dtype: every correction_fn upcasts per block itself.
+                cached_test_activations["blocks"] = dict(test_data["features_B_blocks"])
+            stage2_test_acc = _accuracy(f_b_test + correction_fn(cached_test_activations), w_b, test_labels)
+            # Uncorrected zero-shot accuracy of B in cached-tensor space. This must
+            # match the target_zeroshot baseline vision_rebase.py measures with a
+            # live forward pass; a material gap means the cached features/head do
+            # not come from the model being evaluated (e.g. a cache built with the
+            # source/target assignment swapped), which invalidates any comparison
+            # between the cached-space diagnostics and the live "rebased" column.
+            stage0_test_acc = _accuracy(f_b_test, w_b, test_labels)
+            if verbose:
+                print(
+                    f"{log_prefix} prepare: cached-space B zero-shot test acc = {stage0_test_acc:.4f} "
+                    f"(compare with the target_zeroshot baseline below -- they should match)"
+                )
+                print(
+                    f"{log_prefix} prepare: stage2 ({stage_2_strategy}) cached test acc = {stage2_test_acc:.4f} "
+                    f"(predicted from B's cached features, no alpha -- matches run.py's reported metric)"
+                )
 
         return {
             "correction_fn": correction_fn,
+            **({"block_correction_fn": block_correction_fn, "joint_block_info": joint_info}
+               if stage_2_strategy == "joint_block_ridge" else {}),
             "stage_2_strategy": stage_2_strategy,
             "feature_regime": feature_regime,
             "stage1_regularization_mode": stage1_regularization_mode,
@@ -2143,6 +2224,7 @@ class SteerRebase:
             "num_source_blocks": num_source_blocks,
             "block_group_size": block_group_size,
             "eval_basis_mismatch": eval_basis_mismatch,
+            "evaluation_enabled": evaluation_enabled,
             "diagnostics": {
                 "stage0_test_acc": stage0_test_acc,
                 "stage1_test_acc": stage1_test_acc,
@@ -2192,7 +2274,7 @@ def steer_correction_context(clf_target: Any, prepared: Mapping[str, Any], *, al
     """
     visual = clf_target.model.visual
     original_encode_image = clf_target.model.encode_image
-    needs_blocks = prepared["stage_2_strategy"] in {"block_ridge", "concat_ridge"}
+    needs_blocks = prepared["stage_2_strategy"] in {"block_ridge", "concat_ridge", "joint_block_ridge"}
     block_granularity = str(prepared.get("block_granularity", "residual"))
     token_pooling = str(prepared.get("token_pooling", "mean"))
 
