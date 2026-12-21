@@ -441,6 +441,21 @@ def main() -> None:
         clf_source = OpenClipClassifier.build(source_cfg)
         clf_target = OpenClipClassifier.build(target_cfg)
 
+        ood_evaluator = None
+        if cfg.get("imagenet_sample_dir"):
+            from .imagenet_sample import ImageNetSampleEvaluator
+
+            if not steer_mode or linear_probe_head or bool(cfg.get("alpha_search", False)):
+                raise ValueError("ImageNet sample OOD requires steer, a fixed alpha, and zero-shot heads.")
+            ood_evaluator = ImageNetSampleEvaluator(
+                cfg["imagenet_sample_dir"], clf_source, clf_target, source_cfg, target_cfg,
+                batch_size=int(cfg.get("batch_size", 32)), num_workers=int(cfg.get("num_workers", 0)),
+                device=device,
+                feature_cache_dir=cfg.get("imagenet_cpu_feature_cache_dir"),
+            )
+        elif cfg.get("ood_only", False):
+            raise ValueError("ood_only requires imagenet_sample_dir.")
+
         source_is_vit = hasattr(clf_source.model.visual, "transformer")
         target_is_vit = hasattr(clf_target.model.visual, "transformer")
         source_depth = int(len(clf_source.model.visual.transformer.resblocks)) if source_is_vit else 0
@@ -985,6 +1000,21 @@ def main() -> None:
                     **steer_method_params,
                 )
                 steer_prepared_by_task[task] = prepared
+                if ood_evaluator is not None:
+                    ood_row = ood_evaluator.evaluate_task(
+                        task, clf_source_finetuned, clf_target, prepared, alpha=float(cfg.get("alpha", 1.0)),
+                        source_checkpoint=str(tuned_by_task[task]),
+                    )
+                    if prepared.get("stage_2_strategy") in {"global_ridge", "concat_ridge", "block_ridge", "proj_ridge"} and float(cfg.get("alpha", 1.0)) == 1.0:
+                        diagnostics = prepared["diagnostics"]
+                        ood_row.update(
+                            id_b_pretrained=diagnostics["stage0_test_acc"],
+                            id_b_rebased=diagnostics["stage2_test_acc"],
+                        )
+                    print(f"ImageNet sample OOD ({task}): {ood_row}")
+                    run_logger.log_event("imagenet_ood_task_end", metrics=ood_row, context={"task": task})
+                    # Persist completed tasks even if a later dataset fails.
+                    run_logger.log_summary({"imagenet_ood": ood_evaluator.summary()})
                 if prepared.get("eval_basis_mismatch"):
                     steer_eval_basis_mismatch = True
             else:
@@ -1089,6 +1119,14 @@ def main() -> None:
                 print(f"  {task}: saved legacy visual TV -> {legacy_path}")
                 print(f"  {task}: saved legacy visual TV without conv1 -> {legacy_no_conv1_path}")
                 transported_artifacts[task] = [native_path, legacy_path, legacy_no_conv1_path]
+
+        if cfg.get("ood_only", False):
+            run_logger.log_summary({
+                "suite": suite_name, "tasks": tasks, "method": method.name,
+                "alpha": float(cfg.get("alpha", 1.0)), "imagenet_ood": ood_evaluator.summary(),
+            })
+            run_logger.finish("success")
+            return
 
         rebased_deltas = [_scale_delta(d, w) for d, w in zip(transported_deltas, merge_weights, strict=True)]
         untransported_deltas = [_scale_delta(d, w) for d, w in zip(original_deltas, merge_weights, strict=True)]
@@ -1516,6 +1554,7 @@ def main() -> None:
             )
 
         final_summary = {
+            "imagenet_ood": ood_evaluator.summary() if ood_evaluator is not None else None,
             "suite": suite_name,
             "tasks": tasks,
             "method": method.name,

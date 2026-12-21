@@ -6,7 +6,9 @@ weight-space task-vector delta. It learns, from a tiny few-shot support set, a
 correction to the target model B's pooled visual feature that makes B behave
 like a fine-tuned source model A, without ever touching B's weights. Only
 ``global_ridge`` is a pure linear map on B's final feature (foldable into a
-weight delta); ``global_mlp`` (nonlinear), ``block_ridge`` and ``concat_ridge``
+weight delta, and ``proj_ridge`` does fold it into B's ``visual.proj``: P <- P + dP, with dP a ridge
+from the input h of ``visual.proj`` to the global_ridge target rescaled by ||h P|| per example, so that
+normalize(h (P + dP)) = normalize(f_B + T); feature-space correction only); ``global_mlp`` (nonlinear), ``block_ridge`` and ``concat_ridge``
 (built from B's *intermediate* per-block activations; the latter is one ridge
 on their concatenation) cannot be expressed as a weight delta
 under any approximation. So this method does not implement the ``transport()``
@@ -1680,6 +1682,91 @@ def _collect_integrated_split(
     return data
 
 
+@contextmanager
+def _preproj_output(visual: nn.Module):
+    """Make ``visual(x)`` return its *input of* ``visual.proj`` (the pooled feature h, [B, width]).
+
+    ``visual.proj`` is a bare ``nn.Parameter`` (``pooled @ proj`` in open_clip's ViT), not a module, so it
+    cannot take a forward hook; and ``ln_post`` alone is not enough because with ``final_ln_after_pool=False``
+    it runs on all tokens before pooling. Setting ``proj = None`` for the duration of the context makes
+    open_clip's forward return exactly ``pooled``. The original ``Parameter`` object is restored on exit.
+    Yields the projection matrix [width, d_B].
+    """
+    proj = getattr(visual, "proj", None)
+    if not isinstance(proj, (nn.Parameter, torch.Tensor)) or proj.ndim != 2:
+        raise ValueError("steer proj_ridge requires a CLIP ViT target with a 2-D visual.proj matrix.")
+    visual.proj = None
+    try:
+        yield proj
+    finally:
+        visual.proj = proj
+
+
+@torch.no_grad()
+def _collect_target_preproj_split(
+    *, target_visual: nn.Module, target_loader: Any, device: torch.device
+) -> dict[str, torch.Tensor]:
+    """B's input of ``visual.proj`` (``preproj`` [N, width]) and the norm of its projection (``znorm`` [N]).
+
+    ``z = h @ proj`` is B's un-normalized feature, so ``znorm = ||z||`` is the per-example factor that turns a
+    correction expressed on the L2-normalized feature into one on ``z`` (see ``proj_ridge``).
+    """
+    preproj: list[torch.Tensor] = []
+    znorm: list[torch.Tensor] = []
+    labels: list[torch.Tensor] = []
+    with _preproj_output(target_visual) as proj:
+        proj_dev = proj.detach().to(device=device, dtype=torch.float32)
+        for x_b, y_b in _iter_batches(target_loader, device=device):
+            h = target_visual(x_b).detach().float()
+            preproj.append(h.cpu())
+            znorm.append((h @ proj_dev).norm(dim=-1).cpu())
+            labels.append(y_b.cpu())
+    return {
+        "features_B_preproj": torch.cat(preproj, dim=0),
+        "features_B_znorm": torch.cat(znorm, dim=0),
+        "y_B": torch.cat(labels, dim=0),
+    }
+
+
+def _assert_rows_match(
+    recomputed: torch.Tensor, cached: torch.Tensor, split: str, *, min_median_cosine: float = 0.999, min_cosine: float = 0.99
+) -> None:
+    """Row-wise alignment check between recomputed and cached unit-norm features.
+
+    Caches may come from another device/precision: ViT-L rows differ by numerical noise (e.g. one Cars row of
+    8144 at cosine 0.9989, median 0.999997), so neither an elementwise tolerance nor a strict per-row bound
+    fits. A misaligned or foreign cache instead lowers the *median* cosine and produces rows far below 0.99.
+    """
+    cosine = (recomputed.double() * cached.double()).sum(dim=-1)
+    median, lowest = float(cosine.median()), float(cosine.min())
+    if median < min_median_cosine or lowest < min_cosine:
+        raise ValueError(
+            f"steer proj_ridge: recomputed pre-proj features disagree with the cached {split} features "
+            f"(median row cosine {median:.5f} < {min_median_cosine} or min {lowest:.5f} < {min_cosine}); "
+            "the cache does not belong to this target model/order."
+        )
+
+
+def _load_or_compute_preproj(
+    cache_dir: Path, *, compute_fn: Callable[[], dict[str, torch.Tensor]], force: bool, verbose: bool
+) -> dict[str, torch.Tensor]:
+    """Cache B's pre-``visual.proj`` features next to the split cache (extra files; existing caches stay valid)."""
+    names = ("features_B_preproj", "features_B_znorm", "y_B")
+    if not force and all((cache_dir / f"{n}.pt").exists() for n in names):
+        try:
+            data = {n: torch.load(cache_dir / f"{n}.pt", map_location="cpu", weights_only=True) for n in names}
+            if verbose:
+                print(f"[steer] using cached pre-proj features at {cache_dir}")
+            return data
+        except Exception:
+            pass
+    if verbose:
+        print(f"[steer] computing pre-proj features for {cache_dir}")
+    data = compute_fn()
+    _save_split_cache(cache_dir, data)
+    return data
+
+
 def _cache_split_dir(
     feature_cache_dir: str,
     source_tag: str,
@@ -1852,6 +1939,7 @@ class SteerRebase:
         correction_space: str = "feature",
         stage1_mode: str = "delta_projection",
         global_ridge_lambda_scaling: str = "none",
+        proj_ridge_lambda_scaling: str = "trace",
         integration_points: int | None = None,
         integration_batch_size: int | None = None,
         seed: int = 42,
@@ -1881,8 +1969,17 @@ class SteerRebase:
         logit_space = correction_space == "logit"
         if feature_regime not in {"standard", "linear", "integrated"}:
             raise ValueError("steer feature_regime must be 'standard', 'linear' or 'integrated'")
-        if stage_2_strategy not in {"global_ridge", "global_mlp", "block_ridge", "concat_ridge"}:
-            raise ValueError("steer stage_2_strategy must be one of: global_ridge, global_mlp, block_ridge, concat_ridge")
+        if stage_2_strategy not in {"global_ridge", "global_mlp", "block_ridge", "concat_ridge", "proj_ridge"}:
+            raise ValueError(
+                "steer stage_2_strategy must be one of: global_ridge, global_mlp, block_ridge, concat_ridge, proj_ridge"
+            )
+        if stage_2_strategy == "proj_ridge":
+            # The correction is folded into visual.proj, so it must be linear in h *before* the
+            # L2 normalization: this holds for the feature-space target only.
+            if logit_space or logit_distill:
+                raise ValueError("steer proj_ridge requires correction_space='feature' and stage1_mode='delta_projection'")
+        if proj_ridge_lambda_scaling not in {"none", "trace"}:
+            raise ValueError("steer proj_ridge_lambda_scaling must be 'none' or 'trace'")
         if stage_2_strategy == "block_ridge" and feature_regime not in {"linear", "integrated"}:
             raise ValueError(
                 "steer block_ridge requires feature_regime='linear' or 'integrated' (the standard regime has no per-block deltas)."
@@ -2337,6 +2434,67 @@ class SteerRebase:
                 global_act = activations["global"].double().to(_coef.device)
                 return (global_act @ _coef).to(dtype=activations["global"].dtype, device=activations["global"].device)
 
+        elif stage_2_strategy == "proj_ridge":
+            # Fold the correction into B's own visual.proj: P <- P + dP, with dP the ridge from h (the input of
+            # visual.proj) to the *same* target as global_ridge, rescaled per example by ||z_i|| so that
+            # normalize(h (P + dP)) = normalize(f_B + T). No intercept/centering: proj has no bias.
+            def _preproj(split_name: str, cache_split: str) -> dict[str, torch.Tensor]:
+                _, aligned_target_loader = _aligned_loader_pair(
+                    getattr(source_loaders, split_name),
+                    getattr(target_loaders, split_name),
+                    per_class=train_per_class if split_name == "train" else None,
+                )
+                return _load_or_compute_preproj(
+                    _cache_split_dir(
+                        feature_cache_dir, source_tag, target_tag, task, feature_regime, cache_split, block_granularity, cache_pooling
+                    ),
+                    compute_fn=lambda: _collect_target_preproj_split(
+                        target_visual=target_visual, target_loader=aligned_target_loader, device=dev
+                    ),
+                    force=force_recompute_features,
+                    verbose=verbose,
+                )
+
+            preproj_train, preproj_test = _preproj("train", train_split), _preproj("test", "test")
+            proj_matrix = target_visual.proj.detach().cpu().double()
+            h_train, h_test = preproj_train["features_B_preproj"].double(), preproj_test["features_B_preproj"].double()
+            # Train: the split is seed-independent, so the cache must agree exactly (guards sample alignment).
+            if h_train.shape[0] != f_b.shape[0] or not torch.equal(train_labels.cpu(), preproj_train["y_B"].long()):
+                raise ValueError("steer proj_ridge: pre-proj features and cached features disagree on train labels/size.")
+            _assert_rows_match(_l2_normalize(h_train @ proj_matrix), f_b, "train")
+            f_b_test_live = _l2_normalize(h_test @ proj_matrix)
+            if h_test.shape[0] == f_b_test.shape[0] and torch.equal(test_labels.cpu(), preproj_test["y_B"].long()):
+                _assert_rows_match(f_b_test_live, f_b_test, "test")
+            else:
+                # The held-out test subset is drawn with the run seed (build_vision_loaders) while the test cache
+                # is shared across seeds, so this run's test order can differ from the cached one. The Stage 2
+                # diagnostics then use the live test order, which is the set the live eval is scored on.
+                if verbose:
+                    print(f"{log_prefix} prepare: proj_ridge test cache was built with another seed's test subset; "
+                          "stage0/stage2 diagnostics use this run's test split (stage1 oracle stays on the cached one)")
+                f_b_test, test_labels = f_b_test_live, preproj_test["y_B"].long()
+            znorm_train = preproj_train["features_B_znorm"].double()
+            scaled_target = znorm_train[selected, None] * train_target
+            delta_proj, proj_ridge_lambda_effective = _ridge_or_pinv(
+                h_train[selected], scaled_target, ridge_lambda, proj_ridge_lambda_scaling
+            )
+            if delta_proj.shape != proj_matrix.shape:
+                raise ValueError(f"steer proj_ridge: delta {tuple(delta_proj.shape)} != visual.proj {tuple(proj_matrix.shape)}")
+            proj_train_residual = float(
+                (h_train[selected] @ delta_proj - scaled_target).norm() / scaled_target.norm().clamp_min(1e-30)
+            )
+            proj_delta_rel_norm = float(delta_proj.norm() / proj_matrix.norm())
+            delta_proj = delta_proj.to(dev)
+            proj_matrix = proj_matrix.to(dev)
+
+            def correction_fn(activations: Mapping[str, torch.Tensor], *, _p=proj_matrix, _dp=delta_proj) -> torch.Tensor:
+                # Cached-space equivalent of the folded model: normalize(h (P + dP)) - f_B.
+                h = activations["preproj"].double().to(_p.device)
+                folded = _l2_normalize(h @ (_p + _dp))
+                return (folded - activations["global"].double().to(_p.device)).to(
+                    dtype=activations["global"].dtype, device=activations["global"].device
+                )
+
         elif stage_2_strategy == "global_mlp":
             model = _fit_global_mlp(
                 f_b[selected], train_target, seed=10_000 + seed * 100 + int(selected.numel()), epochs=mlp_epochs, hidden_dim=mlp_hidden_dim
@@ -2585,6 +2743,8 @@ class SteerRebase:
         # (activation hooks + alpha sweep), so comparing the two isolates a
         # Stage 1/2 problem from a live-integration problem.
         cached_test_activations: dict[str, Any] = {"global": f_b_test}
+        if stage_2_strategy == "proj_ridge":
+            cached_test_activations["preproj"] = h_test
         if need_target_blocks:
             # Left in the cached dtype: every correction_fn upcasts per block itself.
             cached_test_activations["blocks"] = dict(test_data["features_B_blocks"])
@@ -2597,6 +2757,8 @@ class SteerRebase:
             _pieces = []
             for _i in range(0, _n_test, _chunk):
                 _acts: dict[str, Any] = {"global": f_b_test[_i : _i + _chunk]}
+                if stage_2_strategy == "proj_ridge":
+                    _acts["preproj"] = h_test[_i : _i + _chunk]
                 if need_target_blocks:
                     _acts["blocks"] = {b: v[_i : _i + _chunk] for b, v in test_data["features_B_blocks"].items()}
                 _pieces.append(correction_fn(_acts))
@@ -2658,6 +2820,22 @@ class SteerRebase:
                 **block_pairing_info,
             },
         }
+        if stage_2_strategy == "proj_ridge":
+            prepared["proj_delta"] = delta_proj.cpu()
+            prepared["diagnostics"].update(
+                {
+                    "proj_ridge_lambda_scaling": proj_ridge_lambda_scaling,
+                    "proj_ridge_lambda_effective": proj_ridge_lambda_effective,
+                    "proj_ridge_train_residual_rel": proj_train_residual,
+                    "proj_delta_rel_norm": proj_delta_rel_norm,
+                }
+            )
+            if verbose:
+                print(
+                    f"{log_prefix} prepare: proj_ridge dP {tuple(delta_proj.shape)} (= visual.proj), "
+                    f"lambda_eff {proj_ridge_lambda_effective:.4g}, train residual {proj_train_residual:.3e}, "
+                    f"||dP||/||P|| {proj_delta_rel_norm:.3e}"
+                )
         if integrated:
             prepared["integration_points"] = integration_points
             prepared["diagnostics"].update(integration_info)
@@ -2736,6 +2914,28 @@ def steer_correction_context(clf_target: Any, prepared: Mapping[str, Any], *, al
     )
     block_granularity = str(prepared.get("block_granularity", "residual"))
     token_pooling = str(prepared.get("token_pooling", "mean"))
+
+    if prepared["stage_2_strategy"] == "proj_ridge":
+        # The correction lives in B's weights: visual.proj += alpha * dP for the duration of the context.
+        # encode_image only re-applies the L2 normalization every other strategy's output already has.
+        proj = getattr(visual, "proj", None)
+        if not isinstance(proj, nn.Parameter) or proj.shape != tuple(prepared["proj_delta"].shape):
+            raise ValueError("steer proj_ridge: the target's visual.proj does not match the fitted delta.")
+        original_proj = proj.detach().clone()
+
+        def proj_encode_image(images: torch.Tensor) -> torch.Tensor:
+            return _l2_normalize(original_encode_image(images))
+
+        with torch.no_grad():
+            proj.add_((float(alpha) * prepared["proj_delta"]).to(device=proj.device, dtype=proj.dtype))
+        clf_target.model.encode_image = proj_encode_image
+        try:
+            yield
+        finally:
+            clf_target.model.encode_image = original_encode_image
+            with torch.no_grad():
+                proj.copy_(original_proj)
+        return
 
     if prepared.get("correction_space", "feature") == "logit":
         # The correction is a logit offset: patch the classifier's forward and add it after the head,

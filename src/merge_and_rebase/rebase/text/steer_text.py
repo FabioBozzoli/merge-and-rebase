@@ -85,6 +85,7 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+from torch.utils.data import DataLoader, Subset
 
 from ...utils.linearization import LinearizedModule
 from ..base import TensorDict
@@ -700,6 +701,197 @@ def _load_or_compute_pooled_blocks(
     return blocks
 
 
+# --------------------------------------------------------------------------
+# proj_ridge: fold the correction into the last backbone linear
+# --------------------------------------------------------------------------
+
+_LASTLIN_CACHE_NAME = "features_B_lastlin.pt"
+_LASTLIN_SEG_CACHE_NAME = "features_B_lastlin_segpool.pt"
+PROJ_RIDGE_INPUTS: tuple[str, ...] = ("global", "tied")
+
+
+def last_linear_and_norm(model: nn.Module) -> tuple[nn.Linear, nn.Module, str]:
+    """``(linear, norm, kind)``: the last backbone ``nn.Linear`` and the per-token norm after it.
+
+    - T5 encoder: ``block[-1].layer[-1].DenseReluDense.wo`` (no bias), then the residual add and the
+      stack's ``final_layer_norm`` (RMSNorm, ``kind="rms"``);
+    - RoBERTa: ``layer[-1].output.dense`` (with bias), then the residual add and ``output.LayerNorm``
+      (``kind="layernorm"``).
+
+    Both are followed only by that norm and the masked mean the classifier pools with, which is
+    what makes a closed-form first-order fold possible (see :class:`_LastLinearCapture`).
+    """
+    if any(stack == "decoder" for stack, _ in _ordered_block_keys(model)):
+        raise ValueError(
+            "steer_text proj_ridge needs an encoder-only target (T5EncoderForSequenceClassification or "
+            "RobertaEncoderForSequenceClassification): the pooled feature must come straight from the last "
+            "block's norm."
+        )
+    block = block_modules(model)[-1]
+    layers = getattr(block, "layer", None)
+    if layers is not None and len(layers) and hasattr(layers[-1], "DenseReluDense"):
+        linear, norm, kind = layers[-1].DenseReluDense.wo, block_final_norms(model)[-1], "rms"
+    elif hasattr(getattr(block, "output", None), "dense") and hasattr(block.output, "LayerNorm"):
+        linear, norm, kind = block.output.dense, block.output.LayerNorm, "layernorm"
+    else:
+        raise ValueError(
+            f"steer_text proj_ridge does not know the last linear of {type(block).__name__}; "
+            "supported: T5 (DenseReluDense.wo + final_layer_norm) and RoBERTa (output.dense + output.LayerNorm)."
+        )
+    if not isinstance(linear, nn.Linear) or not isinstance(getattr(norm, "weight", None), torch.Tensor):
+        raise ValueError("steer_text proj_ridge: the last linear / norm do not have the expected nn.Linear / weight form.")
+    return linear, norm, kind
+
+
+class _LastLinearCapture:
+    """Record, per example, the quantities the first-order fold of the last linear needs.
+
+    With ``r_t = h_t + W u_t (+ b)`` the input of the last norm and ``f = mean_t norm(r_t)`` the pooled
+    feature, a weight change ``dW`` moves ``r_t`` by ``dW u_t``; ignoring the norm's radial term,
+
+        df  ~=  g * ( C ( dW  ubar ) ),    ubar = mean_t( u_t / s_t ),
+
+    where ``g`` is the norm gain, ``s_t`` the token's rms (T5) or std (RoBERTa) and ``C`` the identity (T5)
+    or the centering projection (RoBERTa). ``ubar`` is therefore all a ridge needs as input.
+    Also records ``f_recon = mean_t norm(r_t)``, to check the cache rows against this forward.
+    """
+
+    def __init__(self, model: nn.Module, segments: bool = False) -> None:
+        self.linear, self.norm, self.kind = last_linear_and_norm(model)
+        self.segments = segments
+        self.config = model.config
+        self.input_ids: torch.Tensor | None = None
+        if segments:
+            segment_layout(self.config)  # fail before the first forward
+        self.eps = float(getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6)))
+        self.attention_mask: torch.Tensor | None = None
+        self.ubar: torch.Tensor | None = None
+        self.f_recon: torch.Tensor | None = None
+        self._u: torch.Tensor | None = None
+        self._handles: list[Any] = []
+
+    def _linear_pre(self, _module: nn.Module, inputs: tuple[Any, ...]) -> None:
+        self._u = inputs[0].detach()
+
+    def _norm_post(self, _module: nn.Module, inputs: tuple[Any, ...], output: Any) -> None:
+        if self._u is None:
+            raise RuntimeError("steer_text proj_ridge: the last linear did not run before its norm.")
+        r = inputs[0].detach().float()
+        if self.kind == "rms":
+            scale = (r.square().mean(dim=-1, keepdim=True) + self.eps).sqrt()
+        else:
+            scale = (r.var(dim=-1, unbiased=False, keepdim=True) + self.eps).sqrt()
+        weighted = self._u.float() / scale
+        if self.segments:
+            if self.input_ids is None:
+                raise RuntimeError("steer_text proj_ridge segments: input_ids were not set for this batch.")
+            # [premise; hypothesis; global] of u_t / s_t, concatenated -> [B, 3 d_ff]
+            self.ubar = pool_features(weighted, self.attention_mask, self.input_ids, self.config, "segments")
+        else:
+            self.ubar = _masked_mean(weighted, self.attention_mask)
+        self.f_recon = _masked_mean(output.detach().float(), self.attention_mask)
+        self._u = None
+
+    def __enter__(self) -> _LastLinearCapture:
+        self._handles.append(self.linear.register_forward_pre_hook(self._linear_pre))
+        self._handles.append(self.norm.register_forward_hook(self._norm_post))
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        for handle in self._handles:
+            handle.remove()
+        self._handles.clear()
+
+
+@torch.no_grad()
+def _collect_target_lastlinear(
+    *, target: nn.Module, target_loader: Any, device: torch.device, segments: bool = False
+) -> dict[str, torch.Tensor]:
+    """``ubar [N, d_ff]`` (``[N, 3 d_ff]`` if ``segments``), ``f_recon [N, d]`` and labels ``y [N]``, from a forward of B alone."""
+    ubar: list[torch.Tensor] = []
+    recon: list[torch.Tensor] = []
+    labels: list[torch.Tensor] = []
+    with _head_as_identity(target), _LastLinearCapture(target, segments=segments) as capture:
+        for batch in target_loader:
+            capture.attention_mask = batch["attention_mask"].to(device) if "attention_mask" in batch else None
+            capture.input_ids = batch["input_ids"].to(device) if segments else None
+            _pooled_features(target, batch, device)
+            if capture.ubar is None:
+                raise RuntimeError("steer_text proj_ridge: the last norm did not run during B's forward pass.")
+            ubar.append(capture.ubar.cpu())
+            recon.append(capture.f_recon.cpu())
+            labels.append(batch["labels"].cpu())
+    return {"ubar": torch.cat(ubar), "f_recon": torch.cat(recon), "y": torch.cat(labels)}
+
+
+def _load_or_compute_lastlinear(
+    *, cache_dir: Path, force_recompute: bool, compute_fn: Callable[[], dict[str, torch.Tensor]], verbose: bool,
+    segments: bool = False,
+) -> dict[str, torch.Tensor]:
+    """B's last-linear inputs, cached beside the split's other files (atomic write, B's side only)."""
+    path = cache_dir / (_LASTLIN_SEG_CACHE_NAME if segments else _LASTLIN_CACHE_NAME)
+    if path.exists() and not force_recompute:
+        if verbose:
+            print(f"[steer_text] using cached last-linear features at {path}")
+        return torch.load(path, map_location="cpu", weights_only=True)
+    if verbose:
+        print(f"[steer_text] computing last-linear features for {path}")
+    data = compute_fn()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
+    torch.save(data, tmp)
+    os.replace(tmp, path)
+    return data
+
+
+def _assert_lastlin_rows_match(recomputed: torch.Tensor, cached: torch.Tensor, split: str) -> None:
+    """Row alignment of the recomputed pooled feature with the cached ``features_B``.
+
+    Cosine (median >= 0.999, min >= 0.99) and a median relative error below 1%: a misaligned or
+    foreign cache fails the median, numerical noise from another device does not.
+    """
+    if recomputed.shape != cached.shape:
+        raise ValueError(
+            f"steer_text proj_ridge: recomputed '{split}' features {tuple(recomputed.shape)} vs cached "
+            f"{tuple(cached.shape)}; the cache does not belong to this target model."
+        )
+    a, b = recomputed.double(), cached.double()
+    cosine = (a * b).sum(-1) / (a.norm(dim=-1) * b.norm(dim=-1)).clamp_min(1e-12)
+    rel = (a - b).norm(dim=-1) / b.norm(dim=-1).clamp_min(1e-12)
+    if float(cosine.median()) < 0.999 or float(cosine.min()) < 0.99 or float(rel.median()) > 1e-2:
+        raise ValueError(
+            f"steer_text proj_ridge: recomputed '{split}' pooled features disagree with the cache "
+            f"(median cosine {float(cosine.median()):.5f}, min {float(cosine.min()):.5f}, median relative error "
+            f"{float(rel.median()):.3g}); rerun with force_recompute_features=true."
+        )
+
+
+@contextmanager
+def _added_weight(linear: nn.Linear, delta: torch.Tensor, alpha: float = 1.0):
+    """``linear.weight += alpha * delta`` for the duration of the block, restored bit for bit."""
+    original = linear.weight.detach().clone()
+    with torch.no_grad():
+        linear.weight.add_(float(alpha) * delta.to(device=linear.weight.device, dtype=linear.weight.dtype))
+    try:
+        yield
+    finally:
+        with torch.no_grad():
+            linear.weight.copy_(original)
+
+
+@torch.no_grad()
+def _pooled_on_subset(model: nn.Module, loader: Any, indices: Sequence[int], device: torch.device) -> torch.Tensor:
+    """B's pooled feature for ``loader.dataset[indices]`` (in that order), head as Identity."""
+    subset = DataLoader(
+        Subset(loader.dataset, [int(i) for i in indices]),
+        batch_size=int(loader.batch_size or 32),
+        shuffle=False,
+        collate_fn=loader.collate_fn,
+    )
+    with _head_as_identity(model):
+        return torch.cat([_pooled_features(model, batch, device).double().cpu() for batch in subset])
+
+
 GLOBAL_INPUT_POOLINGS: tuple[str, ...] = ("global", "segments")
 _OUTPUT_SEGMENTS_CACHE_NAME = "features_B_output_segpool.pt"
 
@@ -931,6 +1123,8 @@ class SteerTextRebase:
         mlp_epochs: int = 100,
         stage1_mode: str = "delta_projection",
         global_ridge_lambda_scaling: str = "none",
+        proj_ridge_lambda_scaling: str = "trace",
+        proj_ridge_input: str = "global",
         seed: int = 42,
         verbose: bool = True,
         **kwargs: Any,
@@ -952,10 +1146,17 @@ class SteerTextRebase:
             )
         if feature_regime not in {"standard", "linear"}:
             raise ValueError("steer_text feature_regime must be 'standard' or 'linear'")
-        if stage_2_strategy not in {"global_ridge", "global_mlp", "block_ridge", "joint_ridge"}:
+        if stage_2_strategy not in {"global_ridge", "global_mlp", "block_ridge", "joint_ridge", "proj_ridge"}:
             raise ValueError(
-                "steer_text stage_2_strategy must be one of: global_ridge, global_mlp, block_ridge, joint_ridge"
+                "steer_text stage_2_strategy must be one of: global_ridge, global_mlp, block_ridge, joint_ridge, "
+                "proj_ridge"
             )
+        if proj_ridge_input not in PROJ_RIDGE_INPUTS:
+            raise ValueError(f"steer_text proj_ridge_input must be one of: {', '.join(PROJ_RIDGE_INPUTS)}")
+        if proj_ridge_input != "global" and stage_2_strategy != "proj_ridge":
+            raise ValueError("steer_text proj_ridge_input only applies to stage_2_strategy='proj_ridge'")
+        if proj_ridge_lambda_scaling not in {"none", "trace"}:
+            raise ValueError("steer_text proj_ridge_lambda_scaling must be 'none' or 'trace'")
         if stage_2_strategy == "block_ridge" and feature_regime != "linear":
             raise ValueError("steer_text block_ridge requires feature_regime='linear' (per-block deltas are linear-only).")
         if stage_2_strategy == "joint_ridge" and feature_regime != "linear":
@@ -1302,6 +1503,7 @@ class SteerTextRebase:
         block_pairing_info: dict[str, Any] = {}
 
         global_ridge_lambda_effective = None
+        proj_diag: dict[str, Any] = {}
         if stage_2_strategy == "global_ridge":
             if logit_distill:
                 coefficient, global_ridge_lambda_effective = _ridge_or_pinv(
@@ -1317,6 +1519,113 @@ class SteerTextRebase:
                 x = activations["global_segments"] if global_input_pooling == "segments" else global_act
                 out = x.double().to(_coef.device) @ _coef
                 return out.to(dtype=global_act.dtype, device=global_act.device)
+
+        elif stage_2_strategy == "proj_ridge":
+            # The correction is folded into the weight of B's last backbone linear (T5 wo / RoBERTa
+            # output.dense). A ridge from ubar (see _LastLinearCapture) to the global_ridge target,
+            # expressed through the norm that follows the linear, gives dW; the norm's radial term is
+            # neglected, so the fold is first order and its error is measured below, not assumed.
+            proj_layer, proj_norm, proj_kind = last_linear_and_norm(target_model)
+            gain = proj_norm.weight.detach().double().cpu()
+            usable = gain.abs() > 1e-6 * gain.abs().max()
+            inv_gain = torch.where(usable, 1.0 / gain.where(usable, torch.ones_like(gain)), torch.zeros_like(gain))
+
+            def _fold_target(t: torch.Tensor, *, _g=inv_gain, _kind=proj_kind) -> torch.Tensor:
+                # Least-squares preimage of t under y -> gain * C(y): t / gain, plus (LayerNorm) the
+                # multiple of 1/gain^2 that makes it zero-sum, i.e. reachable through the centering C.
+                z = t * _g
+                if _kind == "layernorm":
+                    z = z - z.sum(-1, keepdim=True) / (_g**2).sum() * _g**2
+                return z
+
+            def _through_norm(y: torch.Tensor, *, _gain=gain, _kind=proj_kind) -> torch.Tensor:
+                if _kind == "layernorm":
+                    y = y - y.mean(-1, keepdim=True)
+                return y * _gain
+
+            # proj_ridge_input="tied": one dW shared by the premise, hypothesis and global segments, i.e. a ridge
+            # on ubar_p + ubar_h + ubar_g. The folded weight can only realize dW * ubar_g, so this input is
+            # NOT what the live model computes; both predictions are reported (proj_realizable_*).
+            tied = proj_ridge_input == "tied"
+            ubar: dict[str, torch.Tensor] = {}
+            ubar_global: dict[str, torch.Tensor] = {}
+            for split, data, feats in (("train", train_data, f_b), ("test", test_data, f_b_test)):
+                entry = _load_or_compute_lastlinear(
+                    cache_dir=_cache_split_dir(feature_cache_dir, source_tag, target_tag, task, cache_feature_regime, split),
+                    force_recompute=force_recompute_features,
+                    compute_fn=lambda split=split: _collect_target_lastlinear(
+                        target=target_model, target_loader=getattr(target_loaders, split), device=dev, segments=tied
+                    ),
+                    verbose=verbose,
+                    segments=tied,
+                )
+                if entry["y"].shape != data["y_A"].shape or not torch.equal(entry["y"].long(), data["y_A"].long()):
+                    raise ValueError(
+                        f"steer_text proj_ridge: the labels of B's '{split}' loader do not line up with the cached "
+                        "split (different examples or order). Rerun with force_recompute_features=true."
+                    )
+                _assert_lastlin_rows_match(entry["f_recon"], feats, split)
+                raw = entry["ubar"].double()
+                if tied:
+                    width = raw.shape[1] // 3
+                    ubar_global[split] = raw[:, 2 * width :]
+                    ubar[split] = raw[:, :width] + raw[:, width : 2 * width] + raw[:, 2 * width :]
+                else:
+                    ubar_global[split] = ubar[split] = raw
+
+            delta_wt, proj_lambda = _ridge_or_pinv(
+                ubar["train"][selected], _fold_target(train_target), ridge_lambda, proj_ridge_lambda_scaling
+            )
+            delta_weight = delta_wt.T.contiguous()  # [d, d_ff], the layout of nn.Linear.weight
+            if tuple(delta_weight.shape) != tuple(proj_layer.weight.shape):
+                raise ValueError(
+                    f"steer_text proj_ridge: delta {tuple(delta_weight.shape)} does not match the last linear "
+                    f"{tuple(proj_layer.weight.shape)}"
+                )
+            stage2_state = {"kind": "proj_ridge", "delta_weight": delta_weight, "lambda_effective": proj_lambda}
+
+            def correction_fn(activations: Mapping[str, Any], *, _dw=delta_wt, _norm=_through_norm) -> torch.Tensor:
+                # First-order feature change implied by the fold, for the cached-space diagnostics only;
+                # the live path adds delta_weight to the model instead (steer_text_correction_context).
+                global_act = activations["global"]
+                out = _norm(activations["ubar"].double().to(_dw.device) @ _dw)
+                return out.to(dtype=global_act.dtype, device=global_act.device)
+
+            support_target = train_target
+            predicted = _through_norm(ubar["train"][selected] @ delta_wt)
+            realizable = _through_norm(ubar_global["train"][selected] @ delta_wt)  # what the folded weight does
+            proj_diag = {
+                "proj_kind": proj_kind,
+                "proj_lambda_effective": proj_lambda,
+                "proj_delta_rel_norm": float(delta_weight.norm() / proj_layer.weight.detach().double().norm()),
+                "proj_unreachable_target_rel": float(
+                    (_through_norm(_fold_target(support_target)) - support_target).norm() / support_target.norm()
+                ),
+                "proj_train_residual_rel": float((predicted - support_target).norm() / support_target.norm()),
+                "proj_input": proj_ridge_input,
+                "proj_realizable_train_residual_rel": float((realizable - support_target).norm() / support_target.norm()),
+                "proj_realizable_test_acc": _accuracy(
+                    f_b_test + _through_norm(ubar_global["test"] @ delta_wt), w_b, b_b, test_labels, mask_class=mask_class
+                ),
+                "global_ridge_ref_test_acc": _accuracy(
+                    f_b_test + f_b_test @ _ridge(x_b[selected], train_target, ridge_lambda),
+                    w_b, b_b, test_labels, mask_class=mask_class,
+                ),
+            }
+            # Real forward of B on the support set with W + dW: how far the first-order fold is from
+            # the feature change the ridge was fit to produce.
+            with _added_weight(proj_layer, delta_weight):
+                real = _pooled_on_subset(target_model, target_loaders.train, selected.tolist(), dev)
+            real_delta = real - f_b[selected]
+            cosine = torch.nn.functional.cosine_similarity(real_delta, support_target, dim=-1)
+            proj_diag.update(
+                proj_support_real_vs_target_rel=float((real_delta - support_target).norm() / support_target.norm()),
+                proj_support_real_vs_linear_rel=float((real_delta - predicted).norm() / predicted.norm().clamp_min(1e-12)),
+                proj_support_real_cosine=float(cosine.mean()),
+            )
+            if verbose:
+                print(f"{log_prefix} prepare: proj_ridge ({proj_kind}) " + " ".join(
+                    f"{k}={v:.4g}" for k, v in proj_diag.items() if isinstance(v, float)))
 
         elif stage_2_strategy == "global_mlp":
             model = _fit_global_mlp(
@@ -1533,6 +1842,8 @@ class SteerTextRebase:
         # goes through the live eval path instead, so a gap between the two
         # isolates a Stage 1/2 problem from a live-integration problem.
         cached_test_activations: dict[str, Any] = {"global": f_b_test}
+        if stage_2_strategy == "proj_ridge":
+            cached_test_activations["ubar"] = ubar["test"]
         if global_input_pooling == "segments":
             cached_test_activations["global_segments"] = x_b_test
         if need_blocks:
@@ -1585,8 +1896,11 @@ class SteerTextRebase:
                 "stage1_rank": stage1_rank,
                 "stage1_energy_threshold": stage1_energy_threshold,
                 **block_pairing_info,
+                **proj_diag,
             },
         }
+        if stage_2_strategy == "proj_ridge":
+            prepared["proj_state"] = {"delta_weight": stage2_state["delta_weight"]}
         if logit_distill:
             prepared["stage1_mode"] = stage1_mode
             prepared["diagnostics"].update(
@@ -1628,6 +1942,12 @@ def steer_text_correction_context(llm: Any, prepared: Mapping[str, Any], *, alph
     the head's own weights and bias apply unchanged on top of it.
     """
     model = getattr(llm, "model", llm)
+    if prepared.get("stage_2_strategy") == "proj_ridge":
+        # The knowledge lives in the weights: add alpha * dW to the last backbone linear, no hook.
+        layer, _, _ = last_linear_and_norm(model)
+        with _added_weight(layer, prepared["proj_state"]["delta_weight"], alpha):
+            yield
+        return
     _, head = head_linear(model)
     correction_fn = prepared["correction_fn"]
     need_blocks = prepared.get("stage_2_strategy") in {"block_ridge", "joint_ridge"}

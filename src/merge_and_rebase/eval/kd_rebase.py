@@ -305,6 +305,7 @@ def run_vision(args: argparse.Namespace) -> None:
             "tasks": args.tasks,
             "device": args.device,
             "dtype": args.dtype,
+            "imagenet_sample_dir": args.imagenet_sample_dir,
         }
         cfg = _load_cfg(args, cli)
         kd = resolve_kd_config(cfg)
@@ -370,6 +371,14 @@ def run_vision(args: argparse.Namespace) -> None:
         baseline_accs: list[float] = []
         kd_accs: list[float] = []
         diagnostics: dict[str, Any] = {}
+        ood_evaluator = None
+        if cfg.get("imagenet_sample_dir"):
+            from .imagenet_sample import ImageNetSampleEvaluator
+
+            ood_evaluator = ImageNetSampleEvaluator(
+                cfg["imagenet_sample_dir"], clf_source, clf_target, source_cfg, target_cfg,
+                batch_size=eval_bs, num_workers=n_workers, device=str(dev),
+            )
 
         for task in tasks:
             started = time.perf_counter()
@@ -541,6 +550,13 @@ def run_vision(args: argparse.Namespace) -> None:
             )  # fmt: skip
             baseline_accs.append(float(baseline_test))
             kd_accs.append(float(kd_test))
+            if ood_evaluator is not None:
+                ood_accuracy = ood_evaluator.score(clf_target, "b")
+                ood_evaluator.results[task] = {
+                    "b_pretrained": ood_evaluator.baselines["b_pretrained"],
+                    "b_distilled": ood_accuracy,
+                }
+                print(f"  {task}: ImageNet sample KD top-1={ood_accuracy:.4f}")
             diagnostics[task] = {
                 "n_support": n_support,
                 "teacher_support_accuracy": teacher_support_acc,
@@ -583,6 +599,7 @@ def run_vision(args: argparse.Namespace) -> None:
                 extra={
                     "source_model": f"{source_cfg.model_name}/{source_cfg.pretrained}",
                     "target_model": f"{target_cfg.model_name}/{target_cfg.pretrained}",
+                    **({"imagenet_ood": ood_evaluator.summary()} if ood_evaluator is not None else {}),
                 },
             )
         )
@@ -999,6 +1016,7 @@ def build_parser() -> argparse.ArgumentParser:
     pv.add_argument("--source-clip-pretrained", type=str, default=None)
     pv.add_argument("--target-clip-model", type=str, default=None)
     pv.add_argument("--target-clip-pretrained", type=str, default=None)
+    pv.add_argument("--imagenet-sample-dir", type=str, default=None)
     pv.set_defaults(func=run_vision)
 
     pt = _common_parser(
