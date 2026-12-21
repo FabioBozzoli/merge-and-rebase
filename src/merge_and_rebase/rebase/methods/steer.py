@@ -337,6 +337,40 @@ def _fit_global_mlp(
     return model
 
 
+def _select_source_blocks(source_deltas: torch.Tensor, top_k: int) -> dict[str, Any]:
+    """Rank E_support ||J_b f_0 delta_theta_b||_2, before Stage 1 transport.
+
+    Includes every cached group (also output); selection uses train support only.
+    The selected IDs retain physical depth order for smoothed-residual fitting.
+    """
+    if source_deltas.ndim != 3 or source_deltas.shape[0] == 0:
+        raise ValueError("source block deltas must be nonempty [support, groups, features]")
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or not 1 <= top_k <= source_deltas.shape[1]:
+        raise ValueError("source_block_top_k must be an integer within the source group count")
+    if not torch.isfinite(source_deltas).all():
+        raise ValueError("source block deltas contain nonfinite values")
+    norms = source_deltas.double().norm(dim=-1).mean(dim=0).tolist()
+    ranking = sorted(range(len(norms)), key=lambda b: (-norms[b], b))
+    return {"norm_definition": "mean_support_l2_source_finetuning_jvp_residual",
+            "norms": norms, "ranking": ranking,
+            "selected_source_ids": sorted(ranking[:top_k]), "top_k": top_k}
+
+
+def _residual_site_groups(num_source: int, num_target: int) -> list[list[int]]:
+    """Original-depth pairing, with output kept separate from transformer groups."""
+    if num_source < 2 or num_target < num_source or (num_target - 1) % (num_source - 1):
+        raise ValueError("residual pairing needs an integer target/source depth ratio")
+    ratio = (num_target - 1) // (num_source - 1)
+    return [list(range(i * ratio, (i + 1) * ratio)) for i in range(num_source - 1)] + [[num_target - 1]]
+
+
+def _selected_residual_inputs(blocks: Mapping[int, torch.Tensor], source_ids: Sequence[int],
+                              site_groups: Sequence[Sequence[int]]) -> dict[int, torch.Tensor]:
+    """Compact fit indices while retaining original target sites; concat in depth order."""
+    return {j: torch.cat([blocks[b] for b in site_groups[s]], dim=-1)
+            for j, s in enumerate(source_ids)}
+
+
 def _fit_block_ridge(
     blocks_train: Mapping[int, torch.Tensor],
     train_targets: torch.Tensor,
@@ -1837,6 +1871,7 @@ class SteerRebase:
         stage1_energy_threshold: float = 0.99,
         ridge_lambda: float = 1.0,
         block_ridge_mode: str = "independent",
+        source_block_top_k: int | None = None,
         rho: float = 0.9,
         block_ridge_lambda_scaling: str = "none",
         block_ridge_diagnostics: bool = False,
@@ -1859,6 +1894,15 @@ class SteerRebase:
         **kwargs: Any,
     ) -> dict[str, Any]:
         del kwargs
+        if source_block_top_k is not None:
+            if (isinstance(source_block_top_k, bool) or not isinstance(source_block_top_k, int)
+                    or not 1 <= source_block_top_k <= 13):
+                raise ValueError("source_block_top_k must be an integer in [1, 13]")
+            if (feature_regime != "linear" or stage_2_strategy != "block_ridge"
+                    or block_granularity != "residual" or block_pairing != "identity"
+                    or block_ridge_input != "per_block" or block_group_strategy != "concat"
+                    or correction_space != "feature"):
+                raise ValueError("source_block_top_k requires linear residual block_ridge, identity pairing, concat per-block feature inputs")
         if stage1_mode not in _STAGE1_MODES:
             raise ValueError(f"steer stage1_mode must be one of: {sorted(_STAGE1_MODES)}")
         logit_distill = stage1_mode == "logit_distill"
@@ -2323,6 +2367,7 @@ class SteerRebase:
         block_error_profile: dict[str, Any] | None = None
         stage2_global_equiv_test_acc = None
         block_pairing_info: dict[str, Any] = {}
+        source_selection = None
         global_ridge_lambda_effective = None
         if stage_2_strategy == "global_ridge":
             if logit_distill:
@@ -2499,6 +2544,15 @@ class SteerRebase:
 
             local_selected = torch.arange(int(selected.numel()))
             local_blocks_train = {b: v[selected] for b, v in grouped_train.items()}
+            selected_source_ids = None
+            if source_block_top_k is not None:
+                source_selection = _select_source_blocks(delta_a_blocks_train[selected], source_block_top_k)
+                selected_source_ids = source_selection["selected_source_ids"]
+                source_selection["target_site_groups"] = _residual_site_groups(num_source_blocks, num_target_blocks_total)
+                block_targets = block_targets[:, selected_source_ids]
+                local_blocks_train = {j: local_blocks_train[b] for j, b in enumerate(selected_source_ids)}
+                if verbose:
+                    print(f"{log_prefix} source finetuning residual selection: {source_selection}")
             coefficients = [
                 c.to(dev)
                 for c in _fit_block_ridge(
@@ -2525,6 +2579,9 @@ class SteerRebase:
                         test_targets = test_targets[:, pairing_perm.to(test_targets.device)]
                     profile_head = None if logit_space else w_b
                     test_blocks = {b: v.double() for b, v in test_data["features_B_blocks"].items()}
+                    if selected_source_ids is not None:
+                        test_targets = test_targets[:, selected_source_ids]
+                        test_blocks = {j: test_blocks[b] for j, b in enumerate(selected_source_ids)}
                     block_error_profile = {
                         "mode": block_ridge_mode,
                         "rho": rho,
@@ -2548,6 +2605,7 @@ class SteerRebase:
                 _granularity=block_granularity,
                 _num_target_blocks_total=num_target_blocks_total,
                 _linear_site_groups=linear_site_groups,
+                _selected_source_ids=selected_source_ids,
             ) -> torch.Tensor:
                 coef_device = _coefficients[0].device
                 if _granularity in {"residual", "attention"}:
@@ -2572,6 +2630,8 @@ class SteerRebase:
                         b: activations["blocks"][b].double().to(coef_device)
                         for b in range(_num_target_blocks_total)
                     }
+                if _selected_source_ids is not None:
+                    blocks = {j: blocks[b] for j, b in enumerate(_selected_source_ids)}
                 out = _predict_block_ridge(_coefficients, blocks)
                 return out.to(dtype=activations["global"].dtype, device=activations["global"].device)
 
@@ -2656,6 +2716,7 @@ class SteerRebase:
                 "stage1_energy_threshold": stage1_energy_threshold,
                 **({"block_error_profile": block_error_profile} if block_error_profile is not None else {}),
                 **block_pairing_info,
+                **({"source_block_selection": source_selection} if source_selection is not None else {}),
             },
         }
         if integrated:
