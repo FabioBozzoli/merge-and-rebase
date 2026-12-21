@@ -65,6 +65,7 @@ nav:
       - Merging: merging.md
       - Rebasin: rebasin.md
       - Text Rebasin: text-rebasin.md
+      - Closed-Form Distillation: closed_form_distillation.md
   - Reference:
       - Methods Overview: methods.md
       - Merge Methods API: api/merge-methods.md
