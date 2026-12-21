@@ -305,3 +305,97 @@ def test_nonlinear_deployment_matches_linearization_and_masking(tmp_path) -> Non
     clone = _Visual(depth=2).to(torch.float64).eval()
     clone.load_state_dict({k.removeprefix("visual."): v for k, v in merged_sd.items()})
     torch.testing.assert_close(F.normalize(clone(x), dim=-1).detach(), merged)
+
+
+# ------------------------- K-FAC solver (approximate, opt-in) -------------------------
+
+
+class _OneLayer(nn.Module):
+    """One selected nn.Linear (`mlp.c_proj`), one token per example: the case where K-FAC is exact for m = 1."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.mlp = nn.Sequential(OrderedDict(c_fc=nn.Linear(5, 7), gelu=nn.GELU(), c_proj=nn.Linear(7, 4)))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.mlp(x)
+
+
+def _one_layer(m: int, seed: int = 0):
+    torch.manual_seed(seed)
+    model = _OneLayer().double().eval()
+    return model, torch.randn(m, 5, dtype=torch.float64)
+
+
+def test_kfac_is_exact_for_one_layer_one_token_one_example() -> None:
+    model, x = _one_layer(m=1)
+    op = _operator(model, x)
+    y = _target(op)
+    exact = cfd.fit_closed_form(op, y, gamma=0.05, solver="primal", compute_dtype="float64")
+    de = op.layout.flatten(exact.delta)
+    for variant in cfd.KFAC_VARIANTS:  # one token per example: expand == reduce == exact
+        approx = cfd.fit_closed_form(op, y, gamma=0.05, solver="kfac", compute_dtype="float64", kfac_variant=variant)
+        da = op.layout.flatten(approx.delta)
+        assert float((de - da).norm() / de.norm()) < 1e-8, variant
+    assert approx.info["solver"] == "kfac" and approx.info["approximate"] is True and exact.info["approximate"] is False
+
+
+def test_kfac_curvature_blocks_match_dense_gram_when_exact() -> None:
+    model, x = _one_layer(m=1)
+    op = _operator(model, x)
+    a, g, rows = cfd.kfac_curvature(op, dtype=torch.float64)
+    pre = cfd.KfacPreconditioner.from_curvature(a, g, rows)
+    jac = _dense_jacobian(op)
+    torch.testing.assert_close(pre.dense_layer(op.layout.names[0]), jac.T @ jac, rtol=1e-9, atol=1e-11)
+
+
+def test_kfac_multi_example_and_sequence_is_a_reasonable_approximation() -> None:
+    model, x = _make(m=4, depth=2)
+    op = _operator(model, x)
+    y = _target(op)
+    exact = cfd.fit_closed_form(op, y, gamma=0.5, solver="dual", compute_dtype="float64")
+    approx = cfd.fit_closed_form(op, y, gamma=0.5, solver="kfac", compute_dtype="float64")
+    assert all(torch.isfinite(t).all() for t in approx.delta.values())
+    assert approx.info["reconstruction_rel_error"] < 1.0  # better than delta = 0
+    assert approx.info["reconstruction_rel_error"] >= exact.info["reconstruction_rel_error"] - 1e-12  # exact is optimal
+    de, da = op.layout.flatten(exact.delta), op.layout.flatten(approx.delta)
+    assert float(de @ da / (de.norm() * da.norm())) > 0.5  # same direction, not the same vector
+    reduce_ = cfd.fit_closed_form(op, y, gamma=0.5, solver="kfac", compute_dtype="float64", kfac_variant="reduce")
+    assert reduce_.info["kfac_variant"] == "reduce" and all(torch.isfinite(t).all() for t in reduce_.delta.values())
+
+
+def test_kfac_probes_are_seeded_and_unbiased_in_expectation() -> None:
+    model, x = _one_layer(m=3)
+    op = _operator(model, x)
+    exact_a, exact_g, rows = cfd.kfac_curvature(op, dtype=torch.float64)
+    name = op.layout.names[0]
+    a1, g1, _ = cfd.kfac_curvature(op, probes=4000, seed=3, dtype=torch.float64)
+    a2, g2, _ = cfd.kfac_curvature(op, probes=4000, seed=3, dtype=torch.float64)
+    assert torch.equal(g1[name], g2[name])
+    torch.testing.assert_close(a1[name], exact_a[name])
+    assert float((g1[name] - exact_g[name]).norm() / exact_g[name].norm()) < 0.1
+    with pytest.raises(ValueError, match="positive"):
+        cfd.kfac_curvature(op, probes=0)
+    with pytest.raises(ValueError, match="variant"):
+        cfd.kfac_curvature(op, variant="nope")
+
+
+def test_kfac_guards() -> None:
+    model, x = _make(m=2)
+    non_linear = cfd.MaskedJacobian(model, x, ["pos"], output_fn=lambda z: F.normalize(z, dim=-1))
+    with pytest.raises(ValueError, match="nn.Linear"):
+        cfd.fit_closed_form(non_linear, _target(non_linear), solver="kfac")
+    op = _operator(model, x)
+    with pytest.raises(ValueError, match="only supported with solver='kfac'"):
+        cfd.ClosedFormDistiller(op, _target(op), solver="dual", kfac_probes=3)
+    with pytest.raises(cfd.GramMemoryError, match="kfac factors"):
+        cfd.ClosedFormDistiller(op, _target(op), solver="kfac", gram_max_memory_gb=1e-12)
+    # auto never selects the approximate solver
+    assert cfd.choose_solver(10, 5) in {"primal", "dual"}
+    # ViT-B/16 figure: 12 x (3072^2 + 768^2) fp32 ~ 0.47 GiB
+    shapes = [torch.Size([768, 3072])] * 12
+    assert cfd.kfac_factor_bytes(shapes, torch.float32) / 2**30 == pytest.approx(0.447, abs=0.01)
+    # the weights of the model are never modified by the curvature pass
+    before = {n: p.detach().clone() for n, p in model.named_parameters()}
+    cfd.fit_closed_form(op, _target(op), solver="kfac", compute_dtype="float64", gamma=0.5)
+    assert all(torch.equal(p, before[n]) for n, p in model.named_parameters())

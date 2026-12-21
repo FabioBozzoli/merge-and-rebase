@@ -39,15 +39,17 @@ place and restores `theta0` bit-exactly.
 | --- | --- | --- |
 | `stage_2_strategy` | - | `"closed_form_distillation"` |
 | `cfd_parameter_mask` | `"mlp_output"` | named mask, suffix list or predicate |
-| `cfd_solver` | `"auto"` | `primal`, `dual`, `auto` |
+| `cfd_solver` | `"auto"` | `primal`, `dual`, `auto` (exact), or `kfac` (**approximate**, opt-in, never chosen by `auto`) |
 | `cfd_gamma` | `1.0` | ridge `gamma > 0` (required: normalized output => `J` has >= m zero singular values) |
 | `cfd_gram_max_memory_gb` | `16` | dense Gram limit; exceeding it raises `GramMemoryError` (no fallback) |
 | `cfd_compute_dtype` | `"float32"` | Gram/solve dtype, `float64` for validation |
 | `cfd_input_chunk` | all | examples per functional pass (memory only, exact) |
+| `cfd_kfac_probes` | exact | `kfac` only: `P` Gaussian output cotangents instead of the `d` coordinate backward passes (unbiased, seeded by the run seed) |
+| `cfd_kfac_variant` | `"expand"` | `kfac` only: `expand` or `reduce` (token treatment) |
 | `cfd_task_vector_dir` | none | if set, saves `<task>_<target>_closed_form_task_vector.pt` |
 
 Requires `correction_space="feature"` and `stage1_mode="delta_projection"`. `cfd_*` keys raise with any other
-strategy. Example (ViT-B-16 datacomp -> laion2b, `few_shot=1`):
+strategy; `cfd_kfac_*` keys raise unless `cfd_solver="kfac"`. Example (ViT-B-16 datacomp -> laion2b, `few_shot=1`):
 
 ```bash
 python -m merge_and_rebase.eval.vision_rebase --config configs/vision8_steer_closed_form_distillation.json
@@ -56,6 +58,44 @@ python -m merge_and_rebase.eval.vision_rebase --config configs/vision8_steer_clo
 Logged: selected parameter names (logger `closed_form_distillation`), number of tensors / parameters / blocks, solver,
 `n`, `p`, Gram size, linearized reconstruction residual and the radial fraction of `Y`. Diagnostics are in
 `prepared["diagnostics"]` (`cfd_*`); `stage2_test_acc` is the live accuracy of the merged model.
+
+## Approximate solver: `cfd_solver="kfac"` (opt-in)
+
+For configurations whose dense Gram does not fit (ViT-B/16: `p ~ 28M`, so the primal Gram is ~3 PB), the primal system
+can be solved with a per-layer Kronecker approximation of `J^T J` instead of the exact Gram. **This is not the
+closed-form solution of the stated problem**; it is never selected by `auto`, `info["approximate"]` is `True`, and
+the log says `(APPROXIMATE)`.
+
+For every selected `nn.Linear` weight `W_l [out, in]`, with `a` the layer input and `g_j` the gradient of output
+coordinate `j` of `f_B` w.r.t. the layer output (`d` backward passes per chunk, or `P` random probes):
+
+```
+expand:  A = sum_{k,t} a a^T,           G = sum_{k,j,t} g g^T,                  J^T J|_l ~ (G (x) A) / (m T)
+reduce:  A = sum_k abar abar^T,          G = sum_{k,j} (sum_t g)(sum_t g)^T,    J^T J|_l ~ (G (x) A) / m
+```
+
+`(blockdiag + m gamma I)^-1 v` is applied through `eigh(A)`, `eigh(G)` (`KfacPreconditioner`); `J^T Y` stays exact
+(one VJP). Both variants are exact for one layer, one token per example and `m = 1` (tested against the dense
+Gram); otherwise they ignore cross-layer and cross-token correlations.
+
+* Memory: `sum_l (in^2 + out^2)` entries, independent of `m`: ViT-B/16, 12 `c_proj` layers, FP32: ~0.45 GiB (x2 peak).
+  Cost: `d` (or `P`) backward passes per chunk + one `eigh` of 3072x3072 and 768x768 per layer.
+* Requires the selected parameters to be `nn.Linear` weights; the hooks assume batch-first `[B, T, features]`
+  (or `[T, B, features]`) activations.
+* **Quality warning.** The exact solver minimizes the objective; K-FAC does not. On a random-init open_clip ViT
+  (`width=64`, 2 blocks, 5 tokens, `d=16`), relative linearized residual vs exact dual:
+
+  | m | gamma | exact | kfac expand | kfac reduce |
+  | --- | --- | --- | --- | --- |
+  | 1 | 0.1 | 0.10 | 7.99 | 39.6 |
+  | 3 | 0.1 | 0.51 | 3.58 | 12.5 |
+  | 48 | 0.1 | 0.95 | 1.29 | 3.61 |
+  | 3 | 10 | 0.92 | 0.91 | 0.91 |
+
+  For small `gamma` the approximation underestimates the curvature and **overshoots** (residual > 1, worse than
+  `delta = 0`); for large `gamma` (ridge-dominated) it is harmless but so is the update. Check
+  `cfd_reconstruction_rel_error` against `1.0` (and against the exact dual at small `m`) before trusting a K-FAC
+  run. These numbers are from a toy random-init model, not from pretrained CLIP.
 
 ## Radial floor
 
@@ -86,5 +126,6 @@ memory and exactness.
 `tests/test_closed_form_distillation.py` (synthetic open_clip-shaped transformer, FP64): JVP/VJP adjoint identity,
 operators vs a test-only dense Jacobian, primal = dual = dense oracle, reconstruction/radial floor, Gram untouched
 across `gamma`, memory error, nonlinear deployment vs linearization (second-order), parameter masking and
-checkpoint integrity, task-vector save/merge. `tests/test_steer_rebase.py::test_closed_form_distillation_*`: exact
+checkpoint integrity, task-vector save/merge, and the K-FAC solver (exact at one layer/token/example, dense-block
+match, probes, guards). `tests/test_steer_rebase.py::test_closed_form_distillation_*`: exact
 identity with the `global_ridge` target, live eval = merged receiver, validation errors.

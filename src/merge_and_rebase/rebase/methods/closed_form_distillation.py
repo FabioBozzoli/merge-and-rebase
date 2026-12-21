@@ -21,6 +21,10 @@ matrix, however, is dense and built column by column from those operators (``K_p
 approximation is used anywhere. Avoiding ``J`` does **not** avoid the cost of the dense Gram matrix, see
 ``docs/closed_form_distillation.md`` for the complexity and memory budget.
 
+``solver="kfac"`` is the one *approximate*, opt-in exception (never chosen by ``auto``): the primal system is
+solved with a per-layer Kronecker-factored (K-FAC "expand") approximation of ``J^T J`` instead of the exact Gram
+(see :func:`kfac_curvature`). ``J^T Y`` stays exact.
+
 After fitting, ``delta*`` is an ordinary task vector (:func:`applied_task_vector`, :func:`merge_task_vector`):
 inference is the plain nonlinear receiver forward of ``theta0 + S delta*``.
 """
@@ -288,6 +292,181 @@ class MaskedJacobian:
 
 
 # --------------------------------------------------------------------------
+# K-FAC approximation of J^T J (opt-in, approximate)
+# --------------------------------------------------------------------------
+
+#: eigh of the raw factor + its eigenvectors are alive together: ~2 factor-sized buffers at the peak.
+KFAC_PEAK_COPIES = 2
+
+
+def kfac_factor_bytes(shapes: Sequence[torch.Size], dtype: torch.dtype) -> int:
+    """Bytes of the K-FAC factors ``A_l (in x in)`` and ``G_l (out x out)`` of every ``[out, in]`` weight."""
+    item = torch.empty((), dtype=dtype).element_size()
+    for shape in shapes:
+        if len(shape) != 2:
+            raise ValueError(f"kfac needs 2-D (nn.Linear) weights, got a parameter of shape {tuple(shape)}")
+    return sum((int(s[0]) ** 2 + int(s[1]) ** 2) * item for s in shapes)
+
+
+def _linear_modules(op: MaskedJacobian) -> dict[str, nn.Linear]:
+    params = dict(op.module.named_parameters())
+    modules: dict[str, nn.Linear] = {}
+    for name in op.layout.names:
+        owner = name.rsplit(".", 1)[0] if "." in name else ""
+        sub = op.module.get_submodule(owner)
+        if not name.endswith("weight") or not isinstance(sub, nn.Linear) or sub.weight is not params[name]:
+            raise ValueError(
+                f"solver='kfac' supports only the weight of nn.Linear modules; {name!r} is not one "
+                f"(got {type(sub).__name__}). Use solver='primal'/'dual' for other parameter masks."
+            )
+        if not torch.equal(params[name].detach(), op.base[name]):
+            raise ValueError(f"solver='kfac': {name!r} changed since the MaskedJacobian was built (theta0 anchor lost)")
+        modules[name] = sub
+    return modules
+
+
+KFAC_VARIANTS = ("expand", "reduce")
+
+
+def _batch_tokens(t: torch.Tensor, batch: int, name: str) -> torch.Tensor:
+    """View a layer input/output-gradient as ``[B, T, features]`` (batch-first, or ``[T, B, features]``)."""
+    if t.ndim == 2:
+        return t.reshape(t.shape[0], 1, t.shape[1])
+    if t.shape[0] == batch:
+        return t.reshape(batch, -1, t.shape[-1])
+    if t.ndim == 3 and t.shape[1] == batch:
+        return t.transpose(0, 1)
+    raise ValueError(f"kfac: cannot find the batch axis (size {batch}) in the input of {name!r}, shape {tuple(t.shape)}")
+
+
+def kfac_curvature(
+    op: MaskedJacobian,
+    *,
+    probes: int | None = None,
+    seed: int = 0,
+    dtype: torch.dtype = torch.float32,
+    variant: str = "expand",
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], int]:
+    """Raw K-FAC statistics ``(A_l, G_l, R)`` of ``J^T J`` for every selected ``nn.Linear`` weight.
+
+    For a layer ``y = W a`` applied to ``R = m T`` rows (``m`` examples, ``T`` tokens), with ``g_{k,j,t}`` the
+    gradient of output coordinate ``j`` of ``f`` w.r.t. the layer output at row ``(k, t)``::
+
+        A_l = sum_{k,t}   a a^T                      (in x in)
+        G_l = sum_{k,j,t} g g^T                      (out x out), exact over all d coordinates j
+        J^T J |_l  ~=  (G_l (x) A_l) / R             (row-major vec of the [out, in] weight)
+
+    That is the ``variant="expand"`` form (default) (tokens treated as independent rows, cross-token terms dropped,
+    ``R = m T``). ``variant="reduce"`` first aggregates the tokens of an example, since the weight
+    gradient is ``sum_t g_t a_t^T ~ (sum_t g_t)(mean_t a_t)^T``::
+
+        A_l = sum_k   abar_k abar_k^T,  abar_k = mean_t a_{k,t}
+        G_l = sum_{k,j} gsum gsum^T,    gsum = sum_t g_{k,j,t}              (``R = m``)
+
+    Both are block-diagonal over layers and exact for one layer, one token per example and ``m = 1``; they
+    are approximations otherwise (``expand`` underestimates the curvature of coherent tokens by up to ``T``). ``probes=P`` replaces the ``d`` coordinate backward passes by ``P`` Gaussian
+    cotangents (``E[g_u g_u^T] = sum_j g_j g_j^T``: unbiased, scaled by ``1 / P``), seeded by ``seed``.
+    """
+    modules = _linear_modules(op)
+    d = op.output_dim
+    if probes is not None and int(probes) < 1:
+        raise ValueError("kfac probes must be a positive integer")
+    if variant not in KFAC_VARIANTS:
+        raise ValueError(f"kfac variant must be one of {KFAC_VARIANTS}")
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+    a_gram = {n: torch.zeros(mod.in_features, mod.in_features, dtype=dtype, device=op.device) for n, mod in modules.items()}
+    g_gram = {n: torch.zeros(mod.out_features, mod.out_features, dtype=dtype, device=op.device) for n, mod in modules.items()}
+    rows = 0
+    for sl in op._slices:
+        x = op.inputs[sl]
+        batch = x.shape[0]
+        acts: dict[str, torch.Tensor] = {}
+        outs: dict[str, torch.Tensor] = {}
+
+        def make_hook(name: str, acts=acts, outs=outs):
+            def hook(_mod: nn.Module, inp: tuple[torch.Tensor, ...], out: torch.Tensor) -> None:
+                acts[name] = inp[0].detach()
+                if not out.requires_grad:
+                    out.requires_grad_(True)
+                outs[name] = out
+
+            return hook
+
+        handles = [mod.register_forward_hook(make_hook(n)) for n, mod in modules.items()]
+        try:
+            with torch.enable_grad():
+                f = op.module(x)
+                if op.output_fn is not None:
+                    f = op.output_fn(f)
+        finally:
+            for h in handles:
+                h.remove()
+        names = list(modules)
+        chunk_rows = None
+        for n in names:
+            a = _batch_tokens(acts[n], batch, n).to(dtype)
+            a = a.reshape(-1, a.shape[-1]) if variant == "expand" else a.mean(dim=1)
+            a_gram[n] += a.T @ a
+            chunk_rows = a.shape[0]
+        rows += int(chunk_rows)
+        if probes is None:
+            cotangents = [(torch.nn.functional.one_hot(torch.full((batch,), j), d).to(f), 1.0) for j in range(d)]
+        else:
+            cotangents = [
+                (torch.randn(batch, d, generator=gen, dtype=torch.float64).to(device=f.device, dtype=f.dtype), 1.0 / int(probes))
+                for _ in range(int(probes))
+            ]
+        for i, (u, scale) in enumerate(cotangents):
+            grads = torch.autograd.grad(
+                f, [outs[n] for n in names], grad_outputs=u, retain_graph=i < len(cotangents) - 1, allow_unused=True
+            )
+            for n, g in zip(names, grads, strict=True):
+                if g is None:
+                    continue
+                g = _batch_tokens(g, batch, n).to(dtype)
+                g = g.reshape(-1, g.shape[-1]) if variant == "expand" else g.sum(dim=1)
+                g_gram[n] += scale * (g.T @ g)
+        del f, outs, acts
+    return a_gram, g_gram, rows
+
+
+@dataclass
+class KfacPreconditioner:
+    """Eigendecompositions of the K-FAC factors: ``(F + c I)^{-1} V`` for ``c`` > 0, any number of ``c``."""
+
+    eig_a: dict[str, tuple[torch.Tensor, torch.Tensor]]
+    eig_g: dict[str, tuple[torch.Tensor, torch.Tensor]]
+    rows: int
+
+    @classmethod
+    def from_curvature(
+        cls, a_gram: Mapping[str, torch.Tensor], g_gram: Mapping[str, torch.Tensor], rows: int
+    ) -> KfacPreconditioner:
+        def eig(matrix: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            values, vectors = torch.linalg.eigh(0.5 * (matrix + matrix.T))
+            return values.clamp_min(0.0), vectors
+
+        return cls({n: eig(a) for n, a in a_gram.items()}, {n: eig(g) for n, g in g_gram.items()}, rows)
+
+    def solve(self, rhs: Mapping[str, torch.Tensor], ridge: float) -> dict[str, torch.Tensor]:
+        """``(blockdiag(G (x) A) / R + ridge I)^{-1} rhs`` per layer, via ``Q_G [ (Q_G^T V Q_A) / (l_G l_A / R + ridge) ] Q_A^T``."""
+        out = {}
+        for n, v in rhs.items():
+            (la, qa), (lg, qg) = self.eig_a[n], self.eig_g[n]
+            v = v.to(qa.dtype)
+            tilde = qg.T @ v @ qa
+            tilde = tilde / (lg[:, None] * la[None, :] / self.rows + ridge)
+            out[n] = qg @ tilde @ qa.T
+        return out
+
+    def dense_layer(self, name: str) -> torch.Tensor:
+        """Dense ``G (x) A / R`` of one layer (tests only: ``(out*in)^2`` entries)."""
+        (la, qa), (lg, qg) = self.eig_a[name], self.eig_g[name]
+        a, g = (qa * la) @ qa.T, (qg * lg) @ qg.T
+        return torch.kron(g, a) / self.rows
+
+
+# --------------------------------------------------------------------------
 # Memory model, Gram matrices and closed-form solvers
 # --------------------------------------------------------------------------
 
@@ -345,9 +524,16 @@ class ClosedFormDistiller:
         gram_max_memory_gb: float = 16.0,
         compute_dtype: str | torch.dtype = "float32",
         symmetrize: bool = True,
+        kfac_probes: int | None = None,
+        kfac_seed: int = 0,
+        kfac_variant: str = "expand",
     ) -> None:
-        if solver not in {"auto", "primal", "dual"}:
-            raise ValueError("closed_form_distillation solver must be 'auto', 'primal' or 'dual'")
+        if kfac_variant not in KFAC_VARIANTS:
+            raise ValueError(f"kfac_variant must be one of {KFAC_VARIANTS}")
+        if solver not in {"auto", "primal", "dual", "kfac"}:
+            raise ValueError("closed_form_distillation solver must be 'auto', 'primal', 'dual' or 'kfac'")
+        if kfac_probes is not None and solver != "kfac":
+            raise ValueError("kfac_probes is only supported with solver='kfac'")
         if gram_max_memory_gb <= 0:
             raise ValueError("gram_max_memory_gb must be positive")
         expected = (operator.num_examples, operator.output_dim)
@@ -368,9 +554,16 @@ class ClosedFormDistiller:
         self.gram_max_memory_gb = float(gram_max_memory_gb)
         self.symmetrize = symmetrize
         self.target = target.detach().to(device=operator.device, dtype=self.dtype)
-        self.gram_size = self.p if self.solver == "primal" else self.n
-        self.gram_bytes = gram_memory_bytes(self.gram_size, self.dtype)
-        self.peak_bytes = SOLVE_PEAK_GRAM_COPIES * self.gram_bytes
+        self.kfac_probes, self.kfac_seed, self.kfac_variant = kfac_probes, int(kfac_seed), kfac_variant
+        if self.solver == "kfac":
+            self.gram_size = 0  # no dense Gram: per-layer Kronecker factors instead
+            self.gram_bytes = kfac_factor_bytes(operator.layout.shapes, self.dtype)
+            self.peak_bytes = KFAC_PEAK_COPIES * self.gram_bytes
+        else:
+            self.gram_size = self.p if self.solver == "primal" else self.n
+            self.gram_bytes = gram_memory_bytes(self.gram_size, self.dtype)
+            self.peak_bytes = SOLVE_PEAK_GRAM_COPIES * self.gram_bytes
+        self._kfac: KfacPreconditioner | None = None
         self._gram: torch.Tensor | None = None
         self._jty: torch.Tensor | None = None
         self.check_memory()
@@ -379,6 +572,11 @@ class ClosedFormDistiller:
     def check_memory(self) -> None:
         """Raise *before* allocating anything if the dense Gram exceeds ``gram_max_memory_gb``."""
         limit = self.gram_max_memory_gb * 2**30
+        if self.gram_bytes > limit and self.solver == "kfac":
+            raise GramMemoryError(
+                f"closed_form_distillation kfac factors need {self.gram_bytes / 2**30:.1f} GiB, exceeding "
+                f"gram_max_memory_gb={self.gram_max_memory_gb:g}. Use a smaller parameter mask or raise the limit."
+            )
         if self.gram_bytes > limit:
             raise GramMemoryError(
                 f"closed_form_distillation {self.solver} Gram is {self.gram_size} x {self.gram_size} "
@@ -423,6 +621,17 @@ class ClosedFormDistiller:
                 "ridge gamma must be > 0: with an L2-normalized receiver output J has at least m zero singular "
                 "values, so the unregularized system is singular"
             )
+        if self.solver == "kfac":
+            if self._kfac is None:
+                a_gram, g_gram, rows = kfac_curvature(
+                    self.op, probes=self.kfac_probes, seed=self.kfac_seed, dtype=self.dtype, variant=self.kfac_variant
+                )
+                self._kfac = KfacPreconditioner.from_curvature(a_gram, g_gram, rows)
+                del a_gram, g_gram
+            rhs = {n: t.to(dtype=self.dtype) for n, t in self.op.vjp(self.target).items()}  # exact J^T Y
+            solved = self._kfac.solve(rhs, self.m * float(gamma))
+            delta = {n: t.to(dtype=self.op.base[n].dtype) for n, t in solved.items()}
+            return ClosedFormResult(delta=delta, info=self.diagnostics(delta, gamma))
         gram = self.build_gram()
         system = gram.clone()  # the cached Gram is never modified: other gammas reuse it
         system.diagonal().add_(self.m * float(gamma))
@@ -443,6 +652,9 @@ class ClosedFormDistiller:
         flat = self.op.layout.flatten(delta).double()
         return {
             "solver": self.solver,
+            "approximate": self.solver == "kfac",
+            "kfac_probes": self.kfac_probes,
+            "kfac_variant": self.kfac_variant if self.solver == "kfac" else None,
             "requested_solver": self.requested_solver,
             "gamma": float(gamma),
             "m": self.m,
@@ -467,6 +679,9 @@ def fit_closed_form(
     gram_max_memory_gb: float = 16.0,
     compute_dtype: str | torch.dtype = "float32",
     symmetrize: bool = True,
+    kfac_probes: int | None = None,
+    kfac_seed: int = 0,
+    kfac_variant: str = "expand",
 ) -> ClosedFormResult:
     """One-shot :class:`ClosedFormDistiller` for a single ``gamma``."""
     distiller = ClosedFormDistiller(
@@ -476,6 +691,9 @@ def fit_closed_form(
         gram_max_memory_gb=gram_max_memory_gb,
         compute_dtype=compute_dtype,
         symmetrize=symmetrize,
+        kfac_probes=kfac_probes,
+        kfac_seed=kfac_seed,
+        kfac_variant=kfac_variant,
     )
     return distiller.solve(gamma)
 
