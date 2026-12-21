@@ -302,7 +302,7 @@ def _run_one(
     if not len(holdout):
         raise ValueError(f"No Stage-2 holdout remains for {spec.task}, shots={point.shots}, seed={seed}")
 
-    logit_map = _stage1_projection(
+    logit_map, _, _ = _stage1_projection(
         f_a=f_a,
         delta_a=delta_a,
         w_a=w_a,

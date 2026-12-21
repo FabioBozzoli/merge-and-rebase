@@ -39,6 +39,10 @@ SVHN_CUSTOM_PREPROCESS = False
 SVHN_TARGET_SIZE = 96
 # Augmentation applied to the train split. Env override: MR_SVHN_AUGMENTATION
 SVHN_AUGMENTATION = "autoaugment"
+# Which model's loaders get the custom pipeline in a source -> target run: "both", or "source"
+# only (the target keeps its stock preprocessing). Env override: MR_SVHN_PREPROCESS_SCOPE
+SVHN_PREPROCESS_SCOPE = "both"
+SVHN_PREPROCESS_SCOPES = ("both", "source")
 
 # open_clip / OpenAI CLIP normalization, used only when the incoming preprocess
 # does not expose a Normalize we can reuse.
@@ -188,6 +192,13 @@ def is_vitb_to_vitb(source_model_name: str, target_model_name: str) -> bool:
     return _is_vitb(source_model_name) and _is_vitb(target_model_name)
 
 
+def svhn_preprocess_scope() -> str:
+    scope = str(os.environ.get("MR_SVHN_PREPROCESS_SCOPE", SVHN_PREPROCESS_SCOPE)).strip()
+    if scope not in SVHN_PREPROCESS_SCOPES:
+        raise ValueError(f"SVHN preprocess scope must be one of: {SVHN_PREPROCESS_SCOPES}. Got {scope!r}.")
+    return scope
+
+
 def svhn_target_size() -> int:
     size = _env_int("MR_SVHN_TARGET_SIZE", SVHN_TARGET_SIZE)
     if size <= 0:
@@ -299,11 +310,12 @@ def maybe_svhn_transforms(
     Swap in the custom SVHN pipeline, or pass the arguments straight through.
 
     Returns ``(train_transform, eval_preprocess)`` unchanged for every dataset other than
-    SVHN, and for SVHN when the override is disabled.  ``enabled`` can impose a
-    caller-specific policy; ``None`` preserves the environment/config master switch.
+    SVHN, and for SVHN when the override is disabled. ``enabled=None`` follows
+    :func:`svhn_preprocess_enabled`; a bool forces it for this call only.
     """
-    use_custom_preprocess = svhn_preprocess_enabled() if enabled is None else bool(enabled)
-    if hf_path != SVHN_HF_PATH or not use_custom_preprocess:
+    if enabled is None:
+        enabled = svhn_preprocess_enabled()
+    if hf_path != SVHN_HF_PATH or not enabled:
         return train_transform, eval_preprocess
 
     target_size = svhn_target_size()

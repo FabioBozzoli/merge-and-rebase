@@ -61,34 +61,28 @@ def test_vision_live_different_depths(tmp_path, target_depth):
         _prepare_tiny_steer(tmp_path,clfs,task='bad',feature_regime='standard',stage_2_strategy='joint_block_ridge')
 
 
-def test_text_joint_attention_cache_and_live(tmp_path, monkeypatch):
+def test_text_joint_attention_cache_and_live(tmp_path):
     import test_text_rebase as helpers
-    original=helpers._text_loaders
-    def pairs(*args,**kwargs):
-        loaders=original(*args,**kwargs)
-        for split in ('train','test'):getattr(loaders,split).dataset.input_ids[:,2]=1
-        return loaders
-    monkeypatch.setattr(helpers,'_text_loaders',pairs)
-    _,target=helpers._steer_prepare(tmp_path,stage_2_strategy='concat_ridge',feature_regime='linear')
+    _,target=helpers._steer_prepare_encoder(tmp_path,stage_2_strategy='concat_ridge',feature_regime='linear')
     external=tmp_path/'external'
-    loaders=pairs()
+    loaders=helpers._pair_text_loaders()
     for split in ('train','test'):
         directory=external/'rte/linear'/split;directory.mkdir(parents=True)
-        old=tmp_path/'cache/src_to_tgt/rte/linear'/split
+        old=tmp_path/'cache/src_enc_to_tgt_enc/rte/linear'/split
         for name in ('features_A','features_B','delta_A','delta_A_blocks','y_A'):
             torch.save(torch.load(old/f'{name}.pt',weights_only=True),directory/f'{name}.pt')
         chunks={}
         for batch in getattr(loaders,split):
-            with torch.no_grad(),_head_as_identity(target),_TextBlockCapture(target,'segments','attention') as capture:
+            with torch.no_grad(),_head_as_identity(target),_TextBlockCapture(target, source="attention", segment_pooling=True) as capture:
                 capture.attention_mask=batch['attention_mask'];capture.input_ids=batch['input_ids']
                 _pooled_features(target,batch,torch.device('cpu'))
             for b,v in capture.activations.items():chunks.setdefault(b,[]).append(v)
         torch.save({b:torch.cat(v) for b,v in chunks.items()},directory/'features_B_blocks_src-attention_pool-mean_segpool.pt')
     params=dict(stage_2_strategy='joint_block_ridge',feature_regime='linear',target_block_pooling='segments',
                 block_source='attention',external_feature_pair_dir=str(external))
-    prepared,target=helpers._steer_prepare(tmp_path,**params)
+    prepared,target=helpers._steer_prepare_encoder(tmp_path,**params)
     batch=next(iter(loaders.test))
-    with torch.no_grad(),_head_as_identity(target) as head,_TextBlockCapture(target,'segments','attention') as capture:
+    with torch.no_grad(),_head_as_identity(target) as head,_TextBlockCapture(target, source="attention", segment_pooling=True) as capture:
         capture.attention_mask=batch['attention_mask'];capture.input_ids=batch['input_ids']
         pooled=_pooled_features(target,batch,torch.device('cpu'))
     blocks=dict(capture.activations);blocks[len(blocks)]=pooled
@@ -102,6 +96,6 @@ def test_text_joint_attention_cache_and_live(tmp_path, monkeypatch):
     torch.testing.assert_close(actual,expected,atol=1e-5,rtol=1e-5)
     (external/'rte/linear/train/delta_A_blocks.pt').unlink()
     with pytest.raises(FileNotFoundError,match='per-block source deltas'):
-        helpers._steer_prepare(tmp_path,**params)
+        helpers._steer_prepare_encoder(tmp_path,**params)
     with pytest.raises(ValueError,match='joint_block_ridge requires'):
-        helpers._steer_prepare(tmp_path,stage_2_strategy='joint_block_ridge',feature_regime='standard')
+        helpers._steer_prepare_encoder(tmp_path,stage_2_strategy='joint_block_ridge',feature_regime='standard')

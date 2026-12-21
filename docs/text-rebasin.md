@@ -113,9 +113,12 @@ key-coverage report at the start of each task so the actual overlap is visible e
 - **`steer_text`** — never touches weights, so it is largely immune to this. `global_ridge` /
   `global_mlp` fit Stage 1/2 from A's feature dimension to B's, whatever those are. `block_ridge`
   explicitly handles a depth mismatch instead of dropping it: when B has more residual blocks
-  than A, `block_group_strategy` (`concat` / `sum_avg`) groups B's blocks down to A's block
-  count first, so every one of B's blocks participates in the fit — not just a name-matching
-  prefix.
+  than A, `block_group_strategy` (`concat` / `sum_avg` / `last`) groups B's blocks down to A's
+  block count first, so B's blocks participate in the fit — not just a name-matching prefix.
+  `concat` concatenates the members of each group, `sum_avg` averages them, and `last` keeps
+  only the deepest member of each group and discards the others (with
+  `target_block_pooling="segments"` that leaves the deeper block's 3 segments, `3D` wide,
+  instead of the `6D` of `concat`).
 
 ## Producing the inputs
 
@@ -246,6 +249,50 @@ This matters because every method here reads through B's head: `steer_text` fits
 its Stage 2 correction as a function of B's pooled feature, so if that feature
 carries no class signal the correction cannot be class-dependent either, and no
 Stage 1 quality can recover it.
+
+## RoBERTa as the target (`FacebookAI/roberta-base`)
+
+`steer_text` can transport a T5 source onto a RoBERTa target. Set `target_model_name_or_path: "FacebookAI/roberta-base"`,
+`target_model_arch: "auto"` and `model_kind: "encoder_classification"`; `configs/block_ridge_ntk_roberta/make_configs.py`
+generates the runs.
+
+- **Model**: `RobertaEncoderForSequenceClassification` — RoBERTa's encoder, the masked mean of the last layer's
+  output and one linear head named `classification_head.out_proj` (the same surface as the T5 encoder wrapper, so
+  head files, `_head_as_identity` and block discovery work unchanged). The mean, not `<s>`, is the feature: it is
+  the same kind of feature as the source's and RoBERTa's pretrained `<s>` is not trained to summarise a sentence.
+  `TextLM.build` picks the wrapper from `config.model_type` (`t5`-family or `roberta`).
+- **Two Stage-2 families**: `global_ridge` / `global_mlp` regress on the last layer's pooled output;
+  `block_ridge` regresses on every block, taken at the end of the block (`block_source="residual"`) or at the
+  input of the attention output projection `attention.output.dense` (`block_source="attention"`). With NTK source
+  checkpoints all of them need `feature_regime="linear"`: a plain forward of an NTK checkpoint is not the function
+  that was trained, so its delta must be linearized.
+- **Segments**: RoBERTa pair-encodes as `<s> premise </s></s> hypothesis </s>` (two separator EOS, T5 has one), so
+  `target_block_pooling="segments"` uses a per-family layout (`_SEGMENT_LAYOUT_BY_MODEL_TYPE`) and refuses model
+  types it does not know instead of guessing the boundary.
+- **Depth**: RoBERTa-base and T5-base both have 12 blocks, so no block grouping happens.
+- **Reusing the source side**: the A half of a cached split (`features_A`, `delta_A`, `delta_A_blocks`, `y_A`, one jvp
+  per source block per batch) does not depend on the target. `method_params.reuse_source_features_from: "<target tag>"`
+  copies it from an existing cache pair with the same source (e.g. `google-t5__t5-large__encoder_classification`) and
+  computes only the target's half. The labels of the two runs must line up row by row (checked, it raises
+  otherwise); afterwards the new pair is self-sufficient.
+
+## Linear probe distillation (`stage1_mode="logit_distill"`): opt-in baseline
+
+`steer_text` accepts the same opt-in mode as vision `steer` (see [Rebasin](rebasin.md#linear-probe-distillation-stage1_modelogit_distill-opt-in-baseline-not-steer)):
+Stage 1 is skipped and one `global_ridge` on B's pooled feature (or on the `[premise; hypothesis; global]`
+segments with `global_input_pooling="segments"`) regresses the support-set logit residual
+`E = (f_A + delta_A) W_A^T - f_B W_B^T`, mapped through `pinv(W_B)` (the corrected logits are exactly
+`f_B W_B^T + b_B + x_B L`). Disabled by default, it is not steer: use it only as a baseline.
+
+- As in Stage 1, head **biases are not part of `E`** (the formulation has none): if `b_A != b_B` the constant
+  logit shift `b_A - b_B` is only fitted insofar as `x_B` has a non-zero mean. The `stage1_test_acc` diagnostic
+  is therefore the "residual oracle" (A's bias-free logits plus `b_B`), not exactly A's accuracy.
+- Text features are not normalized: prefer `global_ridge_lambda_scaling="trace"` so `ridge_lambda` is dimensionless.
+- `ridge_lambda=0` gives the minimum-norm least-squares solution.
+- **Input = all of B's blocks**: `stage_2_strategy="joint_ridge"` with `stage1_mode="logit_distill"` regresses the same residual on the
+  concatenation of B's per-block activations (each block divided by the root of its support mean squared row norm) plus the pooled output.
+  Under LPD only, `joint_ridge` also accepts `target_block_pooling="segments"` (e.g. with `block_source="attention"`, the inputs of the
+  reference steer cell); without LPD that combination is still rejected. `ridge_lambda` must be > 0 and `global_ridge_lambda_scaling` does not apply.
 
 ## Limits
 

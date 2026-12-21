@@ -54,9 +54,9 @@ from typing import Any
 
 import torch
 import torch.nn as nn
-from transformers import T5Config, T5EncoderModel, RobertaConfig, RobertaModel
-from transformers.models.roberta.modeling_roberta import RobertaPreTrainedModel
+from transformers import RobertaConfig, RobertaModel, T5Config, T5EncoderModel
 from transformers.modeling_outputs import SequenceClassifierOutput
+from transformers.models.roberta.modeling_roberta import RobertaPreTrainedModel
 from transformers.models.t5.modeling_t5 import T5PreTrainedModel
 
 
@@ -67,7 +67,12 @@ def masked_mean(hidden: torch.Tensor, attention_mask: torch.Tensor | None) -> to
     stack: ``steer_text._masked_mean`` is an alias to it, so the pooled "CLS"
     feature this model returns and the per-block activations
     ``steer_text._TextBlockCapture`` records are pooled identically by
-    construction rather than by two functions happening to agree.
+    construction rather than by two functions happening to agree -- except for
+    ``_TextBlockCapture``'s residual blocks under ``segment_pooling=True``,
+    which call :func:`segment_pooled` instead (itself built from three calls
+    to this function); the output block (always the plain pooled feature) is
+    unaffected either way. A wrapper built with ``config.feature_pooling="segments"``
+    feeds its head :func:`segment_pooled` instead (see :func:`pool_features`).
 
     Tensors that are not ``[B, T, D]`` pass through unchanged, which is what
     lets the block-capture hook feed it whatever a block returns without
@@ -222,6 +227,14 @@ def pool_features(
     )
 
 
+def _feature_pooling(config: Any) -> str:
+    mode = str(getattr(config, "feature_pooling", "global") or "global").strip().lower()
+    if mode not in FEATURE_POOLINGS:
+        raise ValueError(f"config.feature_pooling must be one of {FEATURE_POOLINGS}, got {mode!r}")
+    if mode == "segments":
+        segment_layout(config)  # fail at construction, not at the first forward
+    return mode
+
 
 class T5EncoderClassificationHead(nn.Module):
     """A single ``out_proj`` linear, wrapped so the qualified name matches T5's.
@@ -270,8 +283,10 @@ class T5EncoderForSequenceClassification(T5PreTrainedModel):
 
     def __init__(self, config: T5Config) -> None:
         super().__init__(config)
+        self.feature_pooling = _feature_pooling(config)
         self.transformer = T5EncoderModel(config)
-        self.classification_head = T5EncoderClassificationHead(config.d_model, config.num_labels)
+        width = config.d_model * (3 if self.feature_pooling == "segments" else 1)
+        self.classification_head = T5EncoderClassificationHead(width, config.num_labels)
         # A T5Config arrives with is_encoder_decoder=True because it describes a
         # seq2seq architecture -- but this model has no decoder, so the flag is
         # simply false of it. Correcting it here is what makes
@@ -307,7 +322,9 @@ class T5EncoderForSequenceClassification(T5PreTrainedModel):
             attention_mask=attention_mask,
             inputs_embeds=inputs_embeds,
         )
-        pooled = masked_mean(encoder_outputs.last_hidden_state, attention_mask)
+        pooled = pool_features(
+            encoder_outputs.last_hidden_state, attention_mask, input_ids, self.config, self.feature_pooling
+        )
         logits = self.classification_head(pooled)
 
         loss = None
@@ -348,7 +365,7 @@ class RobertaEncoderForSequenceClassification(RobertaPreTrainedModel):
 
     def __init__(self, config: RobertaConfig) -> None:
         super().__init__(config)
-        self.feature_pooling = "global"
+        self.feature_pooling = _feature_pooling(config)
         self.roberta = RobertaModel(config, add_pooling_layer=False)
         width = config.hidden_size * (3 if self.feature_pooling == "segments" else 1)
         self.classification_head = T5EncoderClassificationHead(width, config.num_labels)

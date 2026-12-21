@@ -24,7 +24,7 @@ from ..cli_args import (
     merge_non_none,
     parse_json_object_arg,
 )
-from ..data.svhn_preprocess import is_vitb_to_vitb, svhn_preprocess_enabled
+from ..data.svhn_preprocess import is_vitb_to_vitb, svhn_preprocess_enabled, svhn_preprocess_scope
 from ..data.templates import get_templates
 from ..data.vision_loaders import build_vision_loaders, load_hf_splits
 from ..eval.utils import (
@@ -331,6 +331,10 @@ def main() -> None:
                 "method that already defines method_params.shots_per_class / method_params.few_shot."
             )
         linear_probe_shots = int(linear_probe_shots) if linear_probe_shots is not None else None
+        if linear_probe_head and steer_mode and method_params.get("correction_space", "feature") == "logit":
+            # The probe encodes through encode_image and applies the head itself, so it would bypass
+            # the logit-space correction, which steer_correction_context adds in the classifier forward.
+            raise ValueError("linear_probe_head is not supported with steer correction_space='logit'.")
         if linear_probe_head and bool(cfg.get("alpha_search", False)):
             print(
                 "WARNING: linear_probe_head with alpha_search: the head is probed once, on the backbone at "
@@ -431,18 +435,19 @@ def main() -> None:
             dtype=cfg.get("dtype", None),
         )
 
-        svhn_custom_requested = svhn_preprocess_enabled()
-        svhn_custom_preprocess = svhn_custom_requested and is_vitb_to_vitb(
-            source_cfg.model_name,
-            target_cfg.model_name,
+        svhn_explicit_env = "MR_SVHN_PREPROCESS" in os.environ
+        svhn_custom_preprocess = svhn_preprocess_enabled() and (
+            svhn_explicit_env or is_vitb_to_vitb(source_cfg.model_name, target_cfg.model_name)
+        )
+        svhn_source_custom = bool(cfg.get("svhn_source_custom_preprocess", svhn_custom_preprocess))
+        svhn_target_custom = bool(
+            cfg.get("svhn_target_custom_preprocess", svhn_custom_preprocess and svhn_preprocess_scope() == "both")
         )
 
         print(f"Source model (A): {source_cfg.model_name} / {source_cfg.pretrained}")
         print(f"Target model (B): {target_cfg.model_name} / {target_cfg.pretrained}")
-        if svhn_custom_requested:
-            pair = f"{source_cfg.model_name} -> {target_cfg.model_name}"
-            state = "enabled" if svhn_custom_preprocess else "disabled (requires ViT-B -> ViT-B)"
-            print(f"SVHN custom preprocess: {state} for {pair}")
+        if svhn_source_custom or svhn_target_custom:
+            print(f"SVHN custom preprocess: source={svhn_source_custom}, target={svhn_target_custom}")
 
         clf_source = OpenClipClassifier.build(source_cfg)
         clf_target = OpenClipClassifier.build(target_cfg)
@@ -558,7 +563,7 @@ def main() -> None:
                 # comparing different calibration samples against the same
                 # held-out data, not also reshuffling what's held out.
                 seed=_VAL_TEST_SPLIT_SEED,
-                svhn_custom_preprocess=bool(cfg.get("svhn_target_custom_preprocess", svhn_custom_preprocess)),
+                svhn_custom_preprocess=svhn_target_custom,
             )
 
             classnames = list(loaders.classnames)
@@ -606,7 +611,7 @@ def main() -> None:
                     pin_memory=True,
                     val_fraction=float(cfg.get("val_fraction", 0.1)),
                     seed=_VAL_TEST_SPLIT_SEED,
-                    svhn_custom_preprocess=bool(cfg.get("svhn_source_custom_preprocess", svhn_custom_preprocess)),
+                    svhn_custom_preprocess=svhn_source_custom,
                 )
 
             task_source_base_sd = source_base_sd
@@ -972,10 +977,15 @@ def main() -> None:
             elif steer_mode:
                 steer_source_tag = f"{source_cfg.model_name}_{source_cfg.pretrained}"
                 steer_target_tag = f"{target_cfg.model_name}_{target_cfg.pretrained}"
-                if task == "SVHN":
-                    preprocess_tag = "custom" if svhn_custom_preprocess else "clip"
-                    steer_source_tag = f"{steer_source_tag}_svhn-{preprocess_tag}"
-                    steer_target_tag = f"{steer_target_tag}_svhn-{preprocess_tag}"
+                # The environment-based SVHN sweeps already select separate cache
+                # roots for their preprocessing variants and use untagged pair names.
+                if task == "SVHN" and (
+                    not svhn_explicit_env or "svhn_source_custom_preprocess" in cfg or "svhn_target_custom_preprocess" in cfg
+                ):
+                    source_preprocess_tag = "custom" if svhn_source_custom else "clip"
+                    target_preprocess_tag = "custom" if svhn_target_custom else "clip"
+                    steer_source_tag = f"{steer_source_tag}_svhn-{source_preprocess_tag}"
+                    steer_target_tag = f"{steer_target_tag}_svhn-{target_preprocess_tag}"
                 steer_source_tag = str(cfg.get("steer_source_cache_tag", steer_source_tag))
                 steer_target_tag = str(cfg.get("steer_target_cache_tag", steer_target_tag))
                 steer_method_params = dict(method_params)
