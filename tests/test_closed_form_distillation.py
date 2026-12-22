@@ -7,6 +7,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from merge_and_rebase.finetune.regularizers import kfac_ggn
 from merge_and_rebase.rebase.methods import closed_form_distillation as cfd
 
 
@@ -61,7 +62,7 @@ def _make(m: int = 3, depth: int = 2, dtype=torch.float64, seed: int = 0):
 
 def _operator(model, x, **kw):
     names = cfd.select_parameters(model)
-    return cfd.MaskedJacobian(model, x, names, output_fn=lambda z: F.normalize(z, dim=-1), **kw)
+    return cfd.MaskedJacobian(model, x, names, output_fn=F.normalize, **kw)
 
 
 def _dense_jacobian(op: cfd.MaskedJacobian) -> torch.Tensor:
@@ -213,6 +214,23 @@ def test_float32_default_runs_on_float32_model() -> None:
     assert all(torch.isfinite(d).all() for d in res.delta.values())
 
 
+def test_parallel_dual_gram_and_solution_match_serial() -> None:
+    model, x = _make(m=3)
+    op = _operator(model, x, input_chunk=2)
+    y = _target(op)
+    serial = cfd.ClosedFormDistiller(op, y, solver="dual", compute_dtype="float64")
+    parallel = cfd.ClosedFormDistiller(op, y, solver="dual", compute_dtype="float64", gram_workers=2)
+    # Workers must use the operator's private anchor even when the live receiver is updated.
+    with torch.no_grad():
+        dict(model.named_parameters())[op.layout.names[0]].add_(1)
+    torch.testing.assert_close(parallel.build_gram(), serial.build_gram(), atol=1e-12, rtol=1e-12)
+    parallel_result = parallel.solve(0.5)
+    assert parallel_result.info["gram_workers"] == 2
+    torch.testing.assert_close(
+        op.layout.flatten(parallel_result.delta), op.layout.flatten(serial.solve(0.5).delta), atol=1e-12, rtol=1e-12
+    )
+
+
 # --------------------- guards: memory, gamma, shapes -------------------------
 
 
@@ -333,7 +351,7 @@ def test_kfac_is_exact_for_one_layer_one_token_one_example() -> None:
     y = _target(op)
     exact = cfd.fit_closed_form(op, y, gamma=0.05, solver="primal", compute_dtype="float64")
     de = op.layout.flatten(exact.delta)
-    for variant in cfd.KFAC_VARIANTS:  # one token per example: expand == reduce == exact
+    for variant in cfd.KFAC_VARIANTS:  # the previous config spelling also uses the shared collector
         approx = cfd.fit_closed_form(op, y, gamma=0.05, solver="kfac", compute_dtype="float64", kfac_variant=variant)
         da = op.layout.flatten(approx.delta)
         assert float((de - da).norm() / de.norm()) < 1e-8, variant
@@ -343,41 +361,77 @@ def test_kfac_is_exact_for_one_layer_one_token_one_example() -> None:
 def test_kfac_curvature_blocks_match_dense_gram_when_exact() -> None:
     model, x = _one_layer(m=1)
     op = _operator(model, x)
-    a, g, rows = cfd.kfac_curvature(op, dtype=torch.float64)
+    a, g, rows = cfd.kfac_ggn_factors(op, dtype=torch.float64)
     pre = cfd.KfacPreconditioner.from_curvature(a, g, rows)
     jac = _dense_jacobian(op)
     torch.testing.assert_close(pre.dense_layer(op.layout.names[0]), jac.T @ jac, rtol=1e-9, atol=1e-11)
 
 
-def test_kfac_multi_example_and_sequence_is_a_reasonable_approximation() -> None:
+def test_kfac_regularized_condition_number_matches_full_block_diagonal() -> None:
+    def diagonal(*values):
+        return torch.diag(torch.tensor(values, dtype=torch.float64))
+
+    pre = cfd.KfacPreconditioner.from_curvature(
+        {"low": diagonal(0.0, 0.1), "high": diagonal(5.0, 10.0)},
+        {"low": diagonal(1.0, 2.0), "high": diagonal(7.0, 9.0)},
+        rows=3,
+    )
+    curvature = torch.block_diag(pre.dense_layer("low"), pre.dense_layer("high"))
+    rhs = {"low": torch.ones(2, 2, dtype=curvature.dtype), "high": torch.eye(2, dtype=curvature.dtype)}
+    undamped = torch.cat([block.flatten() for block in pre.solve(rhs, 0.0).values()])
+    expected = torch.linalg.pinv(curvature, atol=pre.pseudoinverse_cutoff(), rtol=0.0, hermitian=True) @ torch.cat(
+        [block.flatten() for block in rhs.values()]
+    )
+    torch.testing.assert_close(undamped, expected)
+    for gamma in (3.0, 10.0):
+        ridge = 3 * gamma
+        system = curvature + ridge * torch.eye(curvature.shape[0], dtype=curvature.dtype)
+        smallest, largest = pre.regularized_spectrum_bounds(ridge)
+        assert smallest == pytest.approx(ridge)
+        assert largest / smallest == pytest.approx(float(torch.linalg.cond(system)))
+
+
+def test_kfac_solve_matches_shared_regularizer_factors_for_sequence_batches() -> None:
     model, x = _make(m=4, depth=2)
-    op = _operator(model, x)
+    op = _operator(model, x, input_chunk=2)
     y = _target(op)
-    exact = cfd.fit_closed_form(op, y, gamma=0.5, solver="dual", compute_dtype="float64")
-    approx = cfd.fit_closed_form(op, y, gamma=0.5, solver="kfac", compute_dtype="float64")
-    assert all(torch.isfinite(t).all() for t in approx.delta.values())
-    assert approx.info["reconstruction_rel_error"] < 1.0  # better than delta = 0
-    assert approx.info["reconstruction_rel_error"] >= exact.info["reconstruction_rel_error"] - 1e-12  # exact is optimal
-    de, da = op.layout.flatten(exact.delta), op.layout.flatten(approx.delta)
-    assert float(de @ da / (de.norm() * da.norm())) > 0.5  # same direction, not the same vector
-    reduce_ = cfd.fit_closed_form(op, y, gamma=0.5, solver="kfac", compute_dtype="float64", kfac_variant="reduce")
-    assert reduce_.info["kfac_variant"] == "reduce" and all(torch.isfinite(t).all() for t in reduce_.delta.values())
+    plan = kfac_ggn.TrackedCurvaturePlan(
+        matrix_blocks={
+            name: kfac_ggn.MatrixBlock(name, name.removesuffix(".weight"), bias_key=None)
+            for name in op.layout.names
+        },
+        full_blocks={},
+        param_shapes=dict(zip(op.layout.names, op.layout.shapes, strict=True)),
+        ignored_trainable=[],
+        actual_param_names={name: name for name in op.layout.names},
+    )
+    stats = kfac_ggn.collect_curvature(
+        model, list(x.split(2)), plan, kfac_ggn.KfacGgnConfig(precision="fp64", fisher_num_samples_expectation=0)
+    )
+    result = cfd.fit_closed_form(op, y, gamma=0.5, solver="kfac", compute_dtype="float64")
+    assert result.info["kfac_variant"] == "ggn"
+    num_examples = stats.num_examples_ggT
+    for name, rhs in op.vjp(y).items():
+        curvature = torch.kron(stats.ggT[name].contiguous(), stats.aaT[name].contiguous()) / num_examples**2
+        system = curvature + 0.5 * torch.eye(rhs.numel(), dtype=rhs.dtype)
+        expected = torch.linalg.solve(system, rhs.flatten() / num_examples).reshape_as(rhs)
+        torch.testing.assert_close(result.delta[name], expected)
 
 
 def test_kfac_probes_are_seeded_and_unbiased_in_expectation() -> None:
     model, x = _one_layer(m=3)
     op = _operator(model, x)
-    exact_a, exact_g, rows = cfd.kfac_curvature(op, dtype=torch.float64)
+    exact_a, exact_g, _ = cfd.kfac_ggn_factors(op, dtype=torch.float64)
     name = op.layout.names[0]
-    a1, g1, _ = cfd.kfac_curvature(op, probes=4000, seed=3, dtype=torch.float64)
-    a2, g2, _ = cfd.kfac_curvature(op, probes=4000, seed=3, dtype=torch.float64)
+    a1, g1, _ = cfd.kfac_ggn_factors(op, probes=4000, seed=3, dtype=torch.float64)
+    a2, g2, _ = cfd.kfac_ggn_factors(op, probes=4000, seed=3, dtype=torch.float64)
     assert torch.equal(g1[name], g2[name])
     torch.testing.assert_close(a1[name], exact_a[name])
     assert float((g1[name] - exact_g[name]).norm() / exact_g[name].norm()) < 0.1
     with pytest.raises(ValueError, match="positive"):
-        cfd.kfac_curvature(op, probes=0)
+        cfd.kfac_ggn_factors(op, probes=0)
     with pytest.raises(ValueError, match="variant"):
-        cfd.kfac_curvature(op, variant="nope")
+        cfd.ClosedFormDistiller(op, _target(op), solver="kfac", kfac_variant="reduce")
 
 
 def test_kfac_guards() -> None:

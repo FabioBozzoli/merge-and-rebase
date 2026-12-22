@@ -40,12 +40,14 @@ place and restores `theta0` bit-exactly.
 | `stage_2_strategy` | - | `"closed_form_distillation"` |
 | `cfd_parameter_mask` | `"mlp_output"` | named mask, suffix list or predicate |
 | `cfd_solver` | `"auto"` | `primal`, `dual`, `auto` (exact), or `kfac` (**approximate**, opt-in, never chosen by `auto`) |
-| `cfd_gamma` | `1.0` | ridge `gamma > 0` (required: normalized output => `J` has >= m zero singular values) |
+| `cfd_gamma` | `1.0` | positive ridge; K-FAC/GGN also supports zero via a spectral pseudoinverse |
+| `cfd_gamma_grid` | none | distinct gamma values fitted on the same support using one set of curvature factors |
 | `cfd_gram_max_memory_gb` | `16` | dense Gram limit; exceeding it raises `GramMemoryError` (no fallback) |
 | `cfd_compute_dtype` | `"float32"` | Gram/solve dtype, `float64` for validation |
 | `cfd_input_chunk` | all | examples per functional pass (memory only, exact) |
 | `cfd_kfac_probes` | exact | `kfac` only: `P` Gaussian output cotangents instead of the `d` coordinate backward passes (unbiased, seeded by the run seed) |
-| `cfd_kfac_variant` | `"expand"` | `kfac` only: `expand` or `reduce` (token treatment) |
+| `cfd_kfac_variant` | `"ggn"` | shared fine-tuning K-FAC/GGN collector; existing `"expand"` configs select the same backend |
+| `cfd_gram_workers` | `1` | dense solvers: processes building disjoint Gram column ranges; one visible GPU per worker for CUDA |
 | `cfd_task_vector_dir` | none | if set, saves `<task>_<target>_closed_form_task_vector.pt` |
 
 Requires `correction_space="feature"` and `stage1_mode="delta_projection"`. `cfd_*` keys raise with any other
@@ -59,43 +61,35 @@ Logged: selected parameter names (logger `closed_form_distillation`), number of 
 `n`, `p`, Gram size, linearized reconstruction residual and the radial fraction of `Y`. Diagnostics are in
 `prepared["diagnostics"]` (`cfd_*`); `stage2_test_acc` is the live accuracy of the merged model.
 
+The optional gamma grid reports linearized and nonlinear relative reconstruction errors on the support,
+the predicted update's norm relative to the target, cosine with the target, best nonnegative scale along that
+direction, ridge objective relative to a zero update, and live validation accuracy at alpha 1. The selected
+gamma maximizes validation accuracy, with ties resolved by lower linearized residual and then larger gamma.
+The test accuracy and task vector correspond to the selected gamma. The run summary records every trial.
+For K-FAC/GGN, each trial also reports the spectral condition number of the full regularized
+block-diagonal matrix used in the solve. The ratio uses the smallest and largest eigenvalues across
+all blocks, including the `m gamma` damping, computed from the existing factor spectra.
+At gamma zero, K-FAC/GGN uses the spectral pseudoinverse and drops eigenvalues at or below
+`machine epsilon × largest eigenvalue`. A zero minimum eigenvalue is reported as `inf` in the
+log and as a null condition number with the singularity flag set in the JSON summary.
+
 ## Approximate solver: `cfd_solver="kfac"` (opt-in)
 
-For configurations whose dense Gram does not fit (ViT-B/16: `p ~ 28M`, so the primal Gram is ~3 PB), the primal system
-can be solved with a per-layer Kronecker approximation of `J^T J` instead of the exact Gram. **This is not the
-closed-form solution of the stated problem**; it is never selected by `auto`, `info["approximate"]` is `True`, and
-the log says `(APPROXIMATE)`.
+The approximate primal solver calls `finetune.regularizers.kfac_ggn.collect_curvature` on the receiver's support
+batches. It tracks only the `nn.Linear` weights selected by the distillation mask and differentiates the same
+output transform as the masked Jacobian. In vision this is the normalized embedding. The collector supplies
+activation and gradient factors with its usual sequence normalization and accumulation. Random probes, when
+requested, are averaged to estimate the full output-coordinate sum.
 
-For every selected `nn.Linear` weight `W_l [out, in]`, with `a` the layer input and `g_j` the gradient of output
-coordinate `j` of `f_B` w.r.t. the layer output (`d` backward passes per chunk, or `P` random probes):
+Let `A_sum` and `G_sum` be the collected factors for a layer before averaging over the `m` examples. The
+regularizer's average curvature block is `(G_sum / m) ⊗ (A_sum / m)`. Distillation solves the corresponding
+summed normal equations using `(G_sum ⊗ A_sum) / m + m gamma I` and the exact `J^T Y` from the existing VJP.
+The block solve uses eigendecompositions of the two factors, and caches them across values of `gamma`.
 
-```
-expand:  A = sum_{k,t} a a^T,           G = sum_{k,j,t} g g^T,                  J^T J|_l ~ (G (x) A) / (m T)
-reduce:  A = sum_k abar abar^T,          G = sum_{k,j} (sum_t g)(sum_t g)^T,    J^T J|_l ~ (G (x) A) / m
-```
-
-`(blockdiag + m gamma I)^-1 v` is applied through `eigh(A)`, `eigh(G)` (`KfacPreconditioner`); `J^T Y` stays exact
-(one VJP). Both variants are exact for one layer, one token per example and `m = 1` (tested against the dense
-Gram); otherwise they ignore cross-layer and cross-token correlations.
-
-* Memory: `sum_l (in^2 + out^2)` entries, independent of `m`: ViT-B/16, 12 `c_proj` layers, FP32: ~0.45 GiB (x2 peak).
-  Cost: `d` (or `P`) backward passes per chunk + one `eigh` of 3072x3072 and 768x768 per layer.
-* Requires the selected parameters to be `nn.Linear` weights; the hooks assume batch-first `[B, T, features]`
-  (or `[T, B, features]`) activations.
-* **Quality warning.** The exact solver minimizes the objective; K-FAC does not. On a random-init open_clip ViT
-  (`width=64`, 2 blocks, 5 tokens, `d=16`), relative linearized residual vs exact dual:
-
-  | m | gamma | exact | kfac expand | kfac reduce |
-  | --- | --- | --- | --- | --- |
-  | 1 | 0.1 | 0.10 | 7.99 | 39.6 |
-  | 3 | 0.1 | 0.51 | 3.58 | 12.5 |
-  | 48 | 0.1 | 0.95 | 1.29 | 3.61 |
-  | 3 | 10 | 0.92 | 0.91 | 0.91 |
-
-  For small `gamma` the approximation underestimates the curvature and **overshoots** (residual > 1, worse than
-  `delta = 0`); for large `gamma` (ridge-dominated) it is harmless but so is the update. Check
-  `cfd_reconstruction_rel_error` against `1.0` (and against the exact dual at small `m`) before trusting a K-FAC
-  run. These numbers are from a toy random-init model, not from pretrained CLIP.
+The factors for the 12 ViT-B/16 `c_proj` weights occupy about 0.45 GiB in FP32. Collection uses 512 backward
+passes per batch with exhaustive output coordinates, or one backward pass per random probe. The block
+approximation can yield a worse reconstruction than a zero update. Compare `cfd_reconstruction_rel_error`
+against `1.0` and report validation accuracy alongside it.
 
 ## Radial floor
 
@@ -118,8 +112,9 @@ ViT-L/14, 128 support images, `d = 768`: `n = 98 304`, dual Gram `98 304^2` entr
 workspace). The primal Gram is generally larger (`p > 100M` for the `c_proj` weights). ViT-B/16: `p ~ 28M`, always
 dual. EuroSAT with 10 shots/class: `n = 51 200` (10.5 GB per Gram copy). The exact dense solver is therefore a
 *reference implementation* for small configurations (few shots / few classes); no approximation is substituted,
-a too large request raises. Per-column operator products are executed sequentially (no `vmap`), trading speed for
-memory and exactness.
+a too large request raises. Each worker computes its columns sequentially. With multiple workers, temporary
+shards use one Gram's worth of disk space. The main process assembles the shards on the receiver device and
+solves the same dense system. Parallel jobs require a single node with enough visible GPUs.
 
 ## Tests
 

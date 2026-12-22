@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -103,7 +103,7 @@ class MatrixBlock:
     key: str
     module_name: str | None
     bias_key: str | None
-    layout: str
+    layout: str = _RUNTIME_SEQUENCE_LAYOUT
     is_projection: bool = False
 
 
@@ -713,7 +713,9 @@ def collect_curvature(
     *,
     device: torch.device | str | None = None,
     progress_label: str | None = None,
+    output_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> TaskCurvatureStats:
+    """Collect curvature for the normalized visual output or a supplied output transform."""
     cfg = config if isinstance(config, KfacGgnConfig) else _as_config(config)
     visual = _visual_module(model)
     plan = tracked_params or select_tracked_parameters(visual)
@@ -945,7 +947,7 @@ def collect_curvature(
                             _kahan_add(ggT_accs, key, _matrix_gram_from_rows(rows, normalize_by=denom))
 
                     raw_features.register_hook(proj_grad_hook)
-                features = F.normalize(raw_features, dim=-1)
+                features = F.normalize(raw_features, dim=-1) if output_fn is None else output_fn(raw_features)
                 if cfg.fisher_num_samples_expectation > 0:
                     for sample_idx in range(int(cfg.fisher_num_samples_expectation)):
                         probe = torch.randn_like(features)

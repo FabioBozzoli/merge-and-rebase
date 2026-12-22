@@ -1601,6 +1601,13 @@ def main() -> None:
             "transport_timings": transport_timings,
             "saved_merged_path": saved_merged_path,
         }
+        cfd_diagnostics = {
+            task: prepared["diagnostics"]
+            for task, prepared in steer_prepared_by_task.items()
+            if prepared["stage_2_strategy"] == "closed_form_distillation"
+        }
+        if cfd_diagnostics:
+            final_summary["closed_form_distillation"] = cfd_diagnostics
         run_logger.log_summary(final_summary)
         run_logger.finish("success")
     except Exception as exc:

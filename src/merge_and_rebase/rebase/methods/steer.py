@@ -29,6 +29,7 @@ steer4rebase (https://github.com internal repo at rebasin_linear/steer4rebase):
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -47,6 +48,7 @@ from ...models.openclip_classifier import zero_shot_logits_from_features
 from ...utils.linearization import LinearizedModule, forward_ad_safe_attention_context
 from ..base import TensorDict
 from ..registry import register
+from . import closed_form_distillation as cfd
 
 _LINEARIZED_PARAM_PATTERN = re.compile(r"(?:^|.*\.)(params0|delta)\.(\d+)$")
 
@@ -1729,7 +1731,13 @@ def _collect_target_preproj_split(
 
 
 def _assert_rows_match(
-    recomputed: torch.Tensor, cached: torch.Tensor, split: str, *, min_median_cosine: float = 0.999, min_cosine: float = 0.99
+    recomputed: torch.Tensor,
+    cached: torch.Tensor,
+    split: str,
+    *,
+    min_median_cosine: float = 0.999,
+    min_cosine: float = 0.99,
+    description: str = "proj_ridge: recomputed pre-proj features",
 ) -> None:
     """Row-wise alignment check between recomputed and cached unit-norm features.
 
@@ -1741,7 +1749,7 @@ def _assert_rows_match(
     median, lowest = float(cosine.median()), float(cosine.min())
     if median < min_median_cosine or lowest < min_cosine:
         raise ValueError(
-            f"steer proj_ridge: recomputed pre-proj features disagree with the cached {split} features "
+            f"steer {description} disagree with the cached {split} features "
             f"(median row cosine {median:.5f} < {min_median_cosine} or min {lowest:.5f} < {min_cosine}); "
             "the cache does not belong to this target model/order."
         )
@@ -1946,7 +1954,27 @@ class SteerRebase:
         verbose: bool = True,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        del kwargs
+        cfd_options = {key[4:]: value for key, value in kwargs.items() if key.startswith("cfd_")}
+        closed_form = stage_2_strategy == "closed_form_distillation"
+        if cfd_options and not closed_form:
+            raise ValueError("steer cfd_* options require stage_2_strategy='closed_form_distillation'")
+        unknown_cfd_options = cfd_options.keys() - {
+            "parameter_mask", "solver", "gamma", "gamma_grid", "gram_max_memory_gb", "compute_dtype", "input_chunk",
+            "task_vector_dir", "gram_workers", "kfac_probes", "kfac_variant",
+        }
+        if unknown_cfd_options:
+            raise ValueError(f"Unknown closed-form distillation options: {sorted(unknown_cfd_options)}")
+        if cfd_options.keys() & {"kfac_probes", "kfac_variant"} and cfd_options.get("solver") != "kfac":
+            raise ValueError("steer cfd_kfac_* options require cfd_solver='kfac'")
+        gamma_grid = cfd_options.get("gamma_grid")
+        if gamma_grid is not None:
+            if not isinstance(gamma_grid, (list, tuple)) or not gamma_grid or any(
+                not isinstance(g, (int, float)) or isinstance(g, bool) or not math.isfinite(g) or g < 0
+                for g in gamma_grid
+            ) or len(set(gamma_grid)) != len(gamma_grid):
+                raise ValueError("steer cfd_gamma_grid must be a non-empty list of distinct finite nonnegative numbers")
+            if 0 in gamma_grid and cfd_options.get("solver") != "kfac":
+                raise ValueError("steer cfd_gamma_grid includes zero, which requires cfd_solver='kfac'")
         if stage1_mode not in _STAGE1_MODES:
             raise ValueError(f"steer stage1_mode must be one of: {sorted(_STAGE1_MODES)}")
         logit_distill = stage1_mode == "logit_distill"
@@ -1969,9 +1997,16 @@ class SteerRebase:
         logit_space = correction_space == "logit"
         if feature_regime not in {"standard", "linear", "integrated"}:
             raise ValueError("steer feature_regime must be 'standard', 'linear' or 'integrated'")
-        if stage_2_strategy not in {"global_ridge", "global_mlp", "block_ridge", "concat_ridge", "proj_ridge"}:
+        if stage_2_strategy not in {
+            "global_ridge", "global_mlp", "block_ridge", "concat_ridge", "proj_ridge", "closed_form_distillation"
+        }:
             raise ValueError(
-                "steer stage_2_strategy must be one of: global_ridge, global_mlp, block_ridge, concat_ridge, proj_ridge"
+                "steer stage_2_strategy must be one of: global_ridge, global_mlp, block_ridge, concat_ridge, "
+                "proj_ridge, closed_form_distillation"
+            )
+        if closed_form and (logit_space or logit_distill):
+            raise ValueError(
+                "steer closed_form_distillation requires correction_space='feature' and stage1_mode='delta_projection'"
             )
         if stage_2_strategy == "proj_ridge":
             # The correction is folded into visual.proj, so it must be linear in h *before* the
@@ -2414,6 +2449,143 @@ class SteerRebase:
                         f"numerical rank {stage1_rank}"
                     )
                 print(f"{log_prefix} prepare: stage1 oracle test acc = {stage1_test_acc:.4f} (uses A's delta at test time; diagnostic only)")
+
+        if closed_form:
+            _, aligned_target_loader = _aligned_loader_pair(
+                source_loaders.train, target_loaders.train, per_class=train_per_class
+            )
+            target_dataset = aligned_target_loader.dataset
+            if len(target_dataset) != len(train_labels):
+                raise ValueError("steer closed_form_distillation: target train size differs from the cache")
+            support = Subset(target_dataset, selected.tolist())
+            images, labels = next(iter(DataLoader(support, batch_size=len(support), shuffle=False)))
+            if not torch.equal(labels.long(), train_labels[selected]):
+                raise ValueError("steer closed_form_distillation: target support labels differ from the cache")
+
+            names = cfd.select_parameters(target_visual, mask=cfd_options.get("parameter_mask", "mlp_output"))
+            operator = cfd.MaskedJacobian(
+                target_visual,
+                images.to(dev),
+                names,
+                output_fn=_l2_normalize,
+                input_chunk=cfd_options.get("input_chunk"),
+            )
+            with torch.no_grad():
+                support_features = operator.forward().cpu()
+            _assert_rows_match(
+                support_features,
+                f_b[selected],
+                "train support",
+                description="closed_form_distillation: recomputed target features",
+            )
+            distiller = cfd.ClosedFormDistiller(
+                operator,
+                train_target,
+                solver=cfd_options.get("solver", "auto"),
+                gram_max_memory_gb=cfd_options.get("gram_max_memory_gb", 16.0),
+                compute_dtype=cfd_options.get("compute_dtype", "float32"),
+                gram_workers=cfd_options.get("gram_workers", 1),
+                kfac_probes=cfd_options.get("kfac_probes"),
+                kfac_seed=seed,
+                kfac_variant=cfd_options.get("kfac_variant", "ggn"),
+            )
+            if verbose:
+                curvature = (
+                    "K-FAC/GGN factors" if distiller.solver == "kfac"
+                    else f"{distiller.solver} Gram {distiller.gram_size} x {distiller.gram_size}"
+                )
+                print(
+                    f"{log_prefix} closed_form_distillation: {len(support)} support images, "
+                    f"{len(names)} parameter tensors, {curvature} "
+                    f"({distiller.gram_bytes / 2**30:.2f} GiB, {distiller.gram_workers} workers)"
+                )
+            if gamma_grid is not None:
+                val_loader = target_loaders.val
+                baseline_val = clf_target.top1(val_loader, device=str(dev))
+                if verbose:
+                    print(f"{log_prefix} CFD gamma grid {gamma_grid}; zero-shot val acc={baseline_val:.4f}")
+            trials: list[dict[str, Any]] = []
+            best_score = None
+            gammas = gamma_grid if gamma_grid is not None else (float(cfd_options.get("gamma", 1.0)),)
+            for gamma in gammas:
+                result = distiller.solve(float(gamma))
+                metrics = {f"cfd_{key}": value for key, value in result.info.items()}
+                if gamma_grid is not None:
+                    with cfd.applied_task_vector(target_visual, result.delta):
+                        with torch.no_grad():
+                            merged_features = torch.cat([
+                                _l2_normalize(target_visual(batch)).cpu()
+                                for batch in operator.inputs.split(operator.input_chunk or len(support))
+                            ])
+                        val_acc = clf_target.top1(val_loader, device=str(dev))
+                    live_residual = (merged_features.double() - support_features.double() - train_target).norm()
+                    metrics["cfd_nonlinear_reconstruction_rel_error"] = float(
+                        live_residual / train_target.norm().clamp_min(1e-150)
+                    )
+                    metrics["stage2_val_acc"] = val_acc
+                    trials.append(metrics)
+                    if verbose:
+                        condition = metrics.get("cfd_regularized_condition_number")
+                        condition_log = f"condition_number={condition:.8g} " if condition is not None else ""
+                        if metrics.get("cfd_regularized_matrix_singular"):
+                            condition_log = "condition_number=inf "
+                        if metrics.get("cfd_linear_solve") == "pseudoinverse":
+                            condition_log += (
+                                f"solve=pseudoinverse cutoff={metrics['cfd_pseudoinverse_eigenvalue_cutoff']:.8g} "
+                            )
+                        print(
+                            f"{log_prefix} CFD gamma={gamma:g} "
+                            f"{condition_log}"
+                            f"linear_rel={metrics['cfd_reconstruction_rel_error']:.5g} "
+                            f"nonlinear_rel={metrics['cfd_nonlinear_reconstruction_rel_error']:.5g} "
+                            f"norm_ratio={metrics['cfd_linear_update_norm_ratio']:.5g} "
+                            f"cosine={metrics['cfd_linear_update_cosine']} "
+                            f"best_linear_alpha={metrics['cfd_linear_best_alpha']} "
+                            f"curvature_ratio={metrics['cfd_regularized_curvature_ratio']} "
+                            f"delta_norm={metrics['cfd_delta_norm']:.5g} "
+                            f"objective_ratio={metrics['cfd_objective_ratio_vs_no_update']:.5g} "
+                            f"val_acc={val_acc:.4f}"
+                        )
+                score = (metrics.get("stage2_val_acc", 0.0), -metrics["cfd_reconstruction_rel_error"], float(gamma))
+                if best_score is None or score > best_score:
+                    best_score = score
+                    diagnostics = dict(metrics)
+                    delta = {name: value.detach().cpu().contiguous().clone() for name, value in result.delta.items()}
+            diagnostics["cfd_radial_fraction"] = cfd.radial_fraction(support_features, train_target)
+            if gamma_grid is not None:
+                diagnostics["stage0_val_acc"] = baseline_val
+                diagnostics["cfd_gamma_trials"] = trials
+                if verbose:
+                    print(
+                        f"{log_prefix} CFD selected gamma={diagnostics['cfd_gamma']:g} "
+                        f"by validation accuracy ({diagnostics['stage2_val_acc']:.4f})"
+                    )
+            del result, distiller, operator
+
+            if task_vector_dir := cfd_options.get("task_vector_dir"):
+                path = Path(task_vector_dir) / f"{task}_{target_tag}_closed_form_task_vector.pt"
+                cfd.save_task_vector(
+                    delta,
+                    path,
+                    key_prefix="visual.",
+                    metadata={**diagnostics, "task": task, "seed": seed, "support_indices": selected.tolist()},
+                )
+                diagnostics["cfd_task_vector_path"] = str(path)
+            prepared = {
+                "stage_2_strategy": stage_2_strategy,
+                "feature_regime": feature_regime,
+                "needs_target_blocks": False,
+                "eval_basis_mismatch": eval_basis_mismatch,
+                "cfd_delta": delta,
+                "diagnostics": diagnostics,
+            }
+            diagnostics["stage0_test_acc"] = clf_target.top1(target_loaders.test, device=str(dev))
+            diagnostics["stage1_test_acc"] = stage1_test_acc
+            with steer_correction_context(clf_target, prepared):
+                diagnostics["stage2_test_acc"] = clf_target.top1(target_loaders.test, device=str(dev))
+            if verbose:
+                print(f"{log_prefix} closed_form_distillation: {diagnostics}")
+            return prepared
 
         num_source_blocks = None
         block_group_size = None
@@ -2908,6 +3080,10 @@ def steer_correction_context(clf_target: Any, prepared: Mapping[str, Any], *, al
     ``alpha * correction`` to the zero-shot logits (scaled by ``logit_scale``), never through the head.
     """
     visual = clf_target.model.visual
+    if prepared["stage_2_strategy"] == "closed_form_distillation":
+        with cfd.applied_task_vector(visual, prepared["cfd_delta"], alpha=alpha):
+            yield
+        return
     original_encode_image = clf_target.model.encode_image
     needs_blocks = bool(
         prepared.get("needs_target_blocks", prepared["stage_2_strategy"] in {"block_ridge", "concat_ridge"})
