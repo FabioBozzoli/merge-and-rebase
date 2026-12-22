@@ -325,7 +325,12 @@ def kfac_ggn_factors(
     seed: int = 0,
     dtype: torch.dtype = torch.float32,
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], int]:
-    """Use the fine-tuning collector for the selected weights and the Jacobian's own output transform."""
+    """Use the fine-tuning collector for the selected weights and the Jacobian's own output transform.
+
+    The collector divides both factors by the number of tokens ``T`` of the layer. ``A`` is multiplied back by ``T``,
+    so that ``(G (x) A) / m`` approximates the summed curvature ``J^T J`` of the distillation normal equations.
+    The regularizer keeps its own normalization.
+    """
     from ...finetune.regularizers import kfac_ggn
 
     if probes is not None and (isinstance(probes, bool) or not isinstance(probes, int) or probes < 1):
@@ -358,7 +363,22 @@ def kfac_ggn_factors(
     gradients = {name: param.grad for name, param in params.items()}
     training = {module: module.training for module in op.module.modules()}
     rng = torch.random.fork_rng() if probes is not None else nullcontext()
+    tokens: dict[str, int] = {}
     try:
+        op.module.eval()
+        # Tokens per example of every selected layer, read from one forward pass.
+        handles = [
+            op.module.get_submodule(block.module_name).register_forward_pre_hook(
+                lambda module, inputs, *, key=key: tokens.__setitem__(key, inputs[0].numel() // module.in_features)
+            )
+            for key, block in blocks.items()
+        ]
+        try:
+            with torch.no_grad():
+                op.module(op.inputs[:1])
+        finally:
+            for handle in handles:
+                handle.remove()
         with rng, torch.enable_grad():
             stats = kfac_ggn.collect_curvature(
                 op.module,
@@ -380,7 +400,8 @@ def kfac_ggn_factors(
     if probes is not None:
         for factor in stats.ggT.values():
             factor.div_(probes)  # Monte Carlo estimate of the exhaustive output-coordinate sum.
-    return stats.aaT, stats.ggT, stats.num_examples_ggT
+    a_gram = {name: factor * tokens[name] for name, factor in stats.aaT.items()}
+    return a_gram, stats.ggT, stats.num_examples_ggT
 
 
 @dataclass
@@ -546,7 +567,13 @@ class ClosedFormDistiller:
         kfac_seed: int = 0,
         kfac_variant: str = "ggn",
         gram_workers: int = 1,
+        block_names: Sequence[Sequence[str]] | None = None,
     ) -> None:
+        """``block_names`` (K-FAC only) splits the problem into one independent ridge per block of parameters:
+        ``target`` is then ``[m, B, d]`` and block ``b`` solves
+        ``(1/m)||J_b delta_b - target[:, b]||^2 + gamma ||delta_b||^2`` with ``J_b`` the Jacobian of the final
+        output with respect to ``block_names[b]``. The K-FAC factors are collected once and shared.
+        """
         if kfac_variant not in KFAC_VARIANTS:
             raise ValueError(f"kfac_variant must be one of {KFAC_VARIANTS}")
         if solver not in {"auto", "primal", "dual", "kfac"}:
@@ -555,6 +582,20 @@ class ClosedFormDistiller:
             raise ValueError("kfac_probes is only supported with solver='kfac'")
         if gram_max_memory_gb <= 0:
             raise ValueError("gram_max_memory_gb must be positive")
+        self.block_names = None
+        self.block_targets = None
+        if block_names is not None:
+            if solver != "kfac":
+                raise ValueError("per-block targets are only supported with solver='kfac'")
+            self.block_names = tuple(tuple(names) for names in block_names)
+            flat = [name for names in self.block_names for name in names]
+            if sorted(flat) != sorted(operator.layout.names) or not all(self.block_names):
+                raise ValueError("block_names must be non-empty groups partitioning the selected parameters")
+            expected = (operator.num_examples, len(self.block_names), operator.output_dim)
+            if tuple(target.shape) != expected:
+                raise ValueError(f"per-block target must have shape [m, blocks, d] = {expected}, got {tuple(target.shape)}")
+            self.block_targets = target.detach()
+            target = target.sum(1)  # the global target, used by the diagnostics
         expected = (operator.num_examples, operator.output_dim)
         if tuple(target.shape) != expected:
             raise ValueError(
@@ -672,7 +713,14 @@ class ClosedFormDistiller:
 
     def _jty_flat(self) -> torch.Tensor:
         if self._jty is None:
-            self._jty = self.op.vjp_flat(self.target).to(dtype=self.dtype)
+            if self.block_names is None:
+                self._jty = self.op.vjp_flat(self.target).to(dtype=self.dtype)
+            else:
+                rhs = {}
+                for b, names in enumerate(self.block_names):
+                    grads = self.op.vjp(self.block_targets[:, b].to(device=self.op.device, dtype=self.dtype))
+                    rhs.update({name: grads[name] for name in names})
+                self._jty = self.op.layout.flatten(rhs).to(dtype=self.dtype)
         return self._jty
 
     # -- solve ----------------------------------------------------------------
@@ -688,8 +736,8 @@ class ClosedFormDistiller:
                 a_gram, g_gram, examples = kfac_ggn_factors(
                     self.op, probes=self.kfac_probes, seed=self.kfac_seed, dtype=self.dtype
                 )
-                # GGN averages both factors over examples. The summed normal equations multiply that
-                # curvature by m, so the product of the collected sums uses a single divisor m.
+                # A is summed over examples and tokens, G is summed over examples and averaged over tokens:
+                # the summed normal equations therefore use the product with a single divisor m.
                 self._kfac = KfacPreconditioner.from_curvature(a_gram, g_gram, examples)
                 del a_gram, g_gram
             rhs = self.op.layout.unflatten(self._jty_flat())
@@ -745,6 +793,15 @@ class ClosedFormDistiller:
             "regularized_curvature_ratio": (pred_norm_sq + regularizer) / alignment if alignment > 0 else None,
             "delta_norm": math.sqrt(delta_sq),
         }
+        info["target_split"] = "global" if self.block_names is None else "per_block"
+        if self.block_names is not None:
+            errors = []
+            for b, names in enumerate(self.block_names):
+                only = {n: (delta[n] if n in names else torch.zeros_like(delta[n])) for n in self.op.layout.names}
+                wanted = self.block_targets[:, b].to(device=self.op.device, dtype=torch.float64)
+                residual = self.op.jvp(only).double() - wanted
+                errors.append(float(residual.norm() / wanted.norm().clamp_min(1e-150)))
+            info["block_reconstruction_rel_errors"] = errors
         if self._kfac is not None:
             smallest, largest = self._kfac.regularized_spectrum_bounds(self.m * float(gamma))
             info.update(
