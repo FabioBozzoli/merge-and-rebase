@@ -2502,8 +2502,16 @@ class SteerRebase:
             if gamma_grid is not None:
                 val_loader = target_loaders.val
                 baseline_val = clf_target.top1(val_loader, device=str(dev))
+                base_logits = support_features.double() @ w_b.T
+                oracle_shift = train_target @ w_b.T
+                oracle_logits = base_logits + oracle_shift
+                logit_scale = float(oracle_shift.norm().clamp_min(1e-30))
+                support_baseline_acc = float(base_logits.argmax(dim=1).eq(labels).double().mean())
+                support_oracle_acc = float(oracle_logits.argmax(dim=1).eq(labels).double().mean())
                 if verbose:
                     print(f"{log_prefix} CFD gamma grid {gamma_grid}; zero-shot val acc={baseline_val:.4f}")
+                    print(f"{log_prefix} CFD support ({len(labels)} images): "
+                          f"zero-shot acc={support_baseline_acc:.4f}, stage 1 oracle acc={support_oracle_acc:.4f}")
             trials: list[dict[str, Any]] = []
             best_score = None
             gammas = gamma_grid if gamma_grid is not None else (float(cfd_options.get("gamma", 1.0)),)
@@ -2523,6 +2531,30 @@ class SteerRebase:
                         live_residual / train_target.norm().clamp_min(1e-150)
                     )
                     metrics["stage2_val_acc"] = val_acc
+                    with torch.no_grad():
+                        linear_shift = operator.jvp(result.delta).cpu().double() @ w_b.T
+                    live_shift = (merged_features.double() - support_features.double()) @ w_b.T
+                    metrics.update(
+                        cfd_support_zero_shot_acc=support_baseline_acc,
+                        cfd_support_stage1_acc=support_oracle_acc,
+                        cfd_support_linear_acc=float((base_logits + linear_shift).argmax(dim=1).eq(labels).double().mean()),
+                        cfd_support_live_acc=float((base_logits + live_shift).argmax(dim=1).eq(labels).double().mean()),
+                        cfd_support_linear_logit_rel_error=float((linear_shift - oracle_shift).norm()) / logit_scale,
+                        cfd_support_live_logit_rel_error=float((live_shift - oracle_shift).norm()) / logit_scale,
+                        cfd_support_linearization_logit_rel_error=float((live_shift - linear_shift).norm()) / logit_scale,
+                    )
+                    if distiller.solver == "kfac":
+                        # Check the derivative along the actual update at a small step.
+                        step = 0.01
+                        with torch.no_grad():
+                            plus = operator.forward({name: base + step * result.delta[name]
+                                                     for name, base in operator.base.items()})
+                            minus = operator.forward({name: base - step * result.delta[name]
+                                                      for name, base in operator.base.items()})
+                        fd_shift = ((plus.double() - minus.double()) / (2 * step)).cpu() @ w_b.T
+                        metrics["cfd_fd_logit_rel_error"] = float(
+                            (fd_shift - linear_shift).norm() / linear_shift.norm().clamp_min(1e-30)
+                        )
                     trials.append(metrics)
                     if verbose:
                         condition = metrics.get("cfd_regularized_condition_number")
@@ -2546,6 +2578,20 @@ class SteerRebase:
                             f"objective_ratio={metrics['cfd_objective_ratio_vs_no_update']:.5g} "
                             f"val_acc={val_acc:.4f}"
                         )
+                        print(
+                            f"{log_prefix} CFD gamma={gamma:g} support logits | "
+                            f"accuracy stage1={support_oracle_acc:.4f} "
+                            f"linear={metrics['cfd_support_linear_acc']:.4f} "
+                            f"live={metrics['cfd_support_live_acc']:.4f} | "
+                            f"relative error vs stage1 shift: linear={metrics['cfd_support_linear_logit_rel_error']:.5g} "
+                            f"live={metrics['cfd_support_live_logit_rel_error']:.5g} | "
+                            f"live vs linear={metrics['cfd_support_linearization_logit_rel_error']:.5g}"
+                        )
+                        if distiller.solver == "kfac":
+                            print(
+                                f"{log_prefix} CFD gamma={gamma:g} "
+                                f"JVP vs centered difference (step {step:g})={metrics['cfd_fd_logit_rel_error']:.3e}"
+                            )
                 score = (metrics.get("stage2_val_acc", 0.0), -metrics["cfd_reconstruction_rel_error"], float(gamma))
                 if best_score is None or score > best_score:
                     best_score = score

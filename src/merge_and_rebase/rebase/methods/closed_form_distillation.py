@@ -315,7 +315,99 @@ def kfac_factor_bytes(shapes: Sequence[torch.Size], dtype: torch.dtype) -> int:
     return sum((int(s[0]) ** 2 + int(s[1]) ** 2) * item for s in shapes)
 
 
-KFAC_VARIANTS = ("ggn", "expand")  # Keep the existing expand config as an alias for the GGN collector.
+KFAC_VARIANTS = ("ggn", "expand", "tutorial_reduce")
+
+
+def kfac_tutorial_reduce_factors(
+    op: MaskedJacobian,
+    *,
+    probes: int | None = None,
+    seed: int = 0,
+    dtype: torch.dtype = torch.float32,
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], int]:
+    """Type-II K-FAC for squared feature loss (Dangel et al., §4.3 and §5).
+
+    The output Hessian is I for half squared error. Backpropagate its
+    coordinate basis through the same normalized forward used by the JVP.
+    For weights shared across tokens, extend this with K-FAC-reduce
+    (Eschenhagen et al., §3.2): average activations and sum the propagated
+    vectors over tokens before taking outer products. Return both sums
+    over examples so the summed normal equations use kron(G, A) / m.
+    """
+    if probes is not None and (isinstance(probes, bool) or not isinstance(probes, int) or probes < 1):
+        raise ValueError("kfac probes must be a positive integer")
+    modules = {}
+    a_gram = {}
+    g_gram = {}
+    for name in op.layout.names:
+        owner, _, parameter = name.rpartition(".")
+        layer = op.module.get_submodule(owner)
+        if parameter != "weight" or not isinstance(layer, nn.Linear):
+            raise ValueError(f"solver='kfac' requires an nn.Linear weight, got {name!r}")
+        modules[name] = layer
+        a_gram[name] = torch.zeros(layer.in_features, layer.in_features, device=op.device, dtype=dtype)
+        g_gram[name] = torch.zeros(layer.out_features, layer.out_features, device=op.device, dtype=dtype)
+
+    def token_axis(tensor: torch.Tensor, batch: int, name: str) -> int | None:
+        if tensor.ndim == 2 and tensor.shape[0] == batch:
+            return None
+        if tensor.ndim == 3:
+            if tensor.shape[:2] == (1, 1):
+                return 1
+            batch_axes = [axis for axis in (0, 1) if tensor.shape[axis] == batch]
+            if len(batch_axes) == 1:
+                return 1 - batch_axes[0]
+        raise ValueError(f"Cannot identify the image and token axes for {name}: {tuple(tensor.shape)}, batch={batch}")
+
+    selected = {name: value.detach().requires_grad_() for name, value in op.base.items()}
+    generator = torch.Generator(device=op.device).manual_seed(seed) if probes is not None else None
+    basis = torch.eye(op.output_dim, dtype=op.output_dtype, device=op.device) if probes is None else None
+    captured: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def record(name: str):
+        def hook(_layer, inputs, output):
+            if name in captured:
+                raise ValueError(f"K-FAC-reduce expects one call per layer, got multiple for {name}")
+            captured[name] = (inputs[0].detach(), output)
+        return hook
+
+    handles = []
+    try:
+        for name, layer in modules.items():
+            handles.append(layer.register_forward_hook(record(name)))
+        with torch.enable_grad(), forward_ad_safe_attention_context(op.device):
+            for index, sl in enumerate(op._slices, start=1):
+                captured.clear()
+                inputs = op.inputs[sl]
+                features = op._chunk_forward(selected, inputs)
+                batch = inputs.shape[0]
+                outputs = tuple(captured[name][1] for name in modules)
+                axes = {}
+                for name, (activations, _) in captured.items():
+                    axis = axes[name] = token_axis(activations, batch, name)
+                    activations = activations.to(dtype=dtype)
+                    if axis is not None:
+                        activations = activations.mean(dim=axis)
+                    a_gram[name].addmm_(activations.T, activations)
+
+                count = op.output_dim if probes is None else probes
+                for i in range(count):
+                    if basis is not None:
+                        vector = basis[i].expand_as(features)
+                    else:
+                        vector = torch.randn(features.shape, device=op.device, dtype=features.dtype, generator=generator)
+                    grads = torch.autograd.grad(features, outputs, vector, retain_graph=i + 1 < count)
+                    for name, grad in zip(modules, grads, strict=True):
+                        grad = grad.to(dtype=dtype)
+                        if axes[name] is not None:
+                            grad = grad.sum(dim=axes[name])
+                        g_gram[name].addmm_(grad.T, grad, alpha=1.0 if probes is None else 1.0 / probes)
+                print(f"[cfd K-FAC-reduce] batch {index}/{len(op._slices)}, "
+                      f"{batch} images, {count} output directions", flush=True)
+    finally:
+        for handle in handles:
+            handle.remove()
+    return a_gram, g_gram, op.num_examples
 
 
 def kfac_ggn_factors(
@@ -615,6 +707,7 @@ class ClosedFormDistiller:
         self.symmetrize = symmetrize
         self.target = target.detach().to(device=operator.device, dtype=self.dtype)
         self.kfac_probes, self.kfac_seed = kfac_probes, int(kfac_seed)
+        self.kfac_variant = "ggn" if kfac_variant == "expand" else kfac_variant
         self.gram_workers = gram_workers
         if self.solver == "kfac":
             if isinstance(gram_workers, bool) or not isinstance(gram_workers, int) or gram_workers != 1:
@@ -633,6 +726,7 @@ class ClosedFormDistiller:
             self.gram_bytes = gram_memory_bytes(self.gram_size, self.dtype)
             self.peak_bytes = SOLVE_PEAK_GRAM_COPIES * self.gram_bytes
         self._kfac: KfacPreconditioner | None = None
+        self._gram_spectrum_bounds: tuple[float, float] | None = None
         self._gram: torch.Tensor | None = None
         self._jty: torch.Tensor | None = None
         self.check_memory()
@@ -733,11 +827,11 @@ class ClosedFormDistiller:
             )
         if self.solver == "kfac":
             if self._kfac is None:
-                a_gram, g_gram, examples = kfac_ggn_factors(
+                collect = kfac_tutorial_reduce_factors if self.kfac_variant == "tutorial_reduce" else kfac_ggn_factors
+                a_gram, g_gram, examples = collect(
                     self.op, probes=self.kfac_probes, seed=self.kfac_seed, dtype=self.dtype
                 )
-                # A is summed over examples and tokens, G is summed over examples and averaged over tokens:
-                # the summed normal equations therefore use the product with a single divisor m.
+                # Both variants return per-example sums (with their own token aggregation).
                 self._kfac = KfacPreconditioner.from_curvature(a_gram, g_gram, examples)
                 del a_gram, g_gram
             rhs = self.op.layout.unflatten(self._jty_flat())
@@ -771,7 +865,7 @@ class ClosedFormDistiller:
             "solver": self.solver,
             "approximate": self.solver == "kfac",
             "kfac_probes": self.kfac_probes,
-            "kfac_variant": "ggn" if self.solver == "kfac" else None,
+            "kfac_variant": self.kfac_variant if self.solver == "kfac" else None,
             "requested_solver": self.requested_solver,
             "gamma": float(gamma),
             "m": self.m,
@@ -813,6 +907,24 @@ class ClosedFormDistiller:
             )
             if gamma == 0:
                 info["pseudoinverse_eigenvalue_cutoff"] = self._kfac.pseudoinverse_cutoff()
+        elif self.solver == "dual":
+            if self._gram_spectrum_bounds is None:
+                # The dual inverse is (J J^T + m gamma I)^-1. Compute its
+                # spectral bounds once and reuse them for each gamma trial.
+                eigenvalues = torch.linalg.eigvalsh(self.build_gram())
+                self._gram_spectrum_bounds = (float(eigenvalues[0]), float(eigenvalues[-1]))
+                del eigenvalues
+            smallest, largest = self._gram_spectrum_bounds
+            smallest += self.m * gamma
+            largest += self.m * gamma
+            info.update(
+                regularized_eigenvalue_min=smallest,
+                regularized_eigenvalue_max=largest,
+                regularized_condition_number=largest / smallest if smallest > 0 else None,
+                regularized_matrix_singular=smallest <= 0,
+                linear_solve="inverse",
+                condition_number_matrix="J_JT_plus_m_gamma_I",
+            )
         return info
 
 

@@ -367,6 +367,30 @@ def test_kfac_curvature_blocks_match_dense_gram_when_exact() -> None:
     torch.testing.assert_close(pre.dense_layer(op.layout.names[0]), jac.T @ jac, rtol=1e-9, atol=1e-11)
 
 
+@pytest.mark.parametrize("sequence_first", [False, True])
+def test_tutorial_kfac_reduce_matches_dense_primal_for_mean_pooled_linear(sequence_first) -> None:
+    class PooledLinear(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(5, 3, bias=False, dtype=torch.float64)
+
+        def forward(self, x):
+            if sequence_first:
+                return self.proj(x.transpose(0, 1)).mean(dim=0)
+            return self.proj(x).mean(dim=1)
+
+    model = PooledLinear().eval()
+    x = torch.randn(4, 3, 5, dtype=torch.float64)
+    op = cfd.MaskedJacobian(model, x, ["proj.weight"], input_chunk=2)
+    target = torch.randn(4, 3, dtype=x.dtype)
+    exact = cfd.fit_closed_form(op, target, solver="primal", gamma=0.07, compute_dtype="float64")
+    reduced = cfd.fit_closed_form(
+        op, target, solver="kfac", kfac_variant="tutorial_reduce", gamma=0.07, compute_dtype="float64"
+    )
+    torch.testing.assert_close(reduced.delta["proj.weight"], exact.delta["proj.weight"], rtol=1e-10, atol=1e-12)
+    assert reduced.info["kfac_variant"] == "tutorial_reduce"
+
+
 def test_kfac_regularized_condition_number_matches_full_block_diagonal() -> None:
     def diagonal(*values):
         return torch.diag(torch.tensor(values, dtype=torch.float64))

@@ -845,6 +845,88 @@ def _tiny_steer_models(target_depth: int = 3):
     return source_finetuned, source_pretrained, _make_tiny_clf(depth=target_depth)
 
 
+def test_closed_form_distillation_prepares_and_applies_receiver_delta(tmp_path) -> None:
+    from merge_and_rebase.rebase.methods.closed_form_distillation import load_task_vector, merge_task_vector
+
+    torch.manual_seed(31)
+    clfs = _tiny_steer_models()
+    clf_target = clfs[2]
+    loaders = _tiny_loaders()
+    before = {name: value.clone() for name, value in clf_target.model.state_dict().items()}
+    prepared = _prepare_tiny_steer(
+        tmp_path,
+        clfs,
+        task="TaskCFD",
+        loaders=loaders,
+        feature_regime="linear",
+        stage_2_strategy="closed_form_distillation",
+        cfd_parameter_mask=["proj"],
+        cfd_input_chunk=4,
+        cfd_task_vector_dir=str(tmp_path / "vectors"),
+    )
+    diagnostics = prepared["diagnostics"]
+    assert diagnostics["cfd_m"] == 2 * len(_CLASSNAMES)
+    task_vector, metadata = load_task_vector(diagnostics["cfd_task_vector_path"])
+    assert set(task_vector) == {"visual.proj"}
+    assert task_vector["visual.proj"].norm() > 0
+    assert len(metadata["support_indices"]) == diagnostics["cfd_m"]
+    assert all(torch.equal(value, before[name]) for name, value in clf_target.model.state_dict().items())
+
+    merged = merge_task_vector(before, task_vector, alpha=0.5)
+    with steer_correction_context(clf_target, prepared, alpha=0.5):
+        torch.testing.assert_close(clf_target.model.visual.proj, merged["visual.proj"])
+    torch.testing.assert_close(clf_target.model.visual.proj, before["visual.proj"], atol=0, rtol=0)
+
+
+def test_closed_form_gamma_grid_reuses_kfac_and_selects_on_validation(tmp_path, monkeypatch) -> None:
+    from merge_and_rebase.rebase.methods import closed_form_distillation as cfd
+
+    torch.manual_seed(31)
+    clfs = _tiny_steer_models()
+    loaders = _tiny_loaders()
+    loaders.val = _tiny_loaders().test
+    before = {name: value.clone() for name, value in clfs[2].model.state_dict().items()}
+    collect = cfd.kfac_ggn_factors
+    factor_calls = []
+
+    def collect_once(*args, **kwargs):
+        factor_calls.append(1)
+        return collect(*args, **kwargs)
+
+    monkeypatch.setattr(cfd, "kfac_ggn_factors", collect_once)
+    gammas = [0.0, 1.0, 10.0, 100.0]
+    prepared = _prepare_tiny_steer(
+        tmp_path,
+        clfs,
+        task="TaskCFDGrid",
+        loaders=loaders,
+        stage_2_strategy="closed_form_distillation",
+        cfd_solver="kfac",
+        cfd_parameter_mask=["fc.weight"],
+        cfd_gamma_grid=gammas,
+        cfd_task_vector_dir=str(tmp_path / "vectors"),
+    )
+    diagnostics = prepared["diagnostics"]
+    trials = diagnostics["cfd_gamma_trials"]
+    assert factor_calls == [1]
+    assert [trial["cfd_gamma"] for trial in trials] == gammas
+    assert trials[0]["cfd_linear_solve"] == "pseudoinverse"
+    assert trials[0]["cfd_pseudoinverse_eigenvalue_cutoff"] > 0
+    condition_numbers = [
+        float("inf") if trial["cfd_regularized_matrix_singular"] else trial["cfd_regularized_condition_number"]
+        for trial in trials
+    ]
+    assert condition_numbers == sorted(condition_numbers, reverse=True)
+    assert all(value >= 1 for value in condition_numbers)
+    assert all(0 <= trial["stage2_val_acc"] <= 1 and trial["cfd_nonlinear_reconstruction_rel_error"] >= 0 for trial in trials)
+    selected = max(
+        trials, key=lambda row: (row["stage2_val_acc"], -row["cfd_reconstruction_rel_error"], row["cfd_gamma"])
+    )
+    _, metadata = cfd.load_task_vector(diagnostics["cfd_task_vector_path"])
+    assert diagnostics["cfd_gamma"] == metadata["cfd_gamma"] == selected["cfd_gamma"]
+    assert all(torch.equal(value, before[name]) for name, value in clfs[2].model.state_dict().items())
+
+
 def test_concat_ridge_adds_target_blocks_to_standard_cache(tmp_path) -> None:
     """A standard cache built by global_ridge gains only features_B_blocks.pt for concat_ridge."""
     torch.manual_seed(6)
