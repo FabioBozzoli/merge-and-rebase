@@ -527,6 +527,31 @@ def _fit_concat_ridge(
     return coefficients, info
 
 
+def _cfd_block_targets(
+    names: Sequence[str], delta_a_blocks: torch.Tensor, logit_map: torch.Tensor, p_b: torch.Tensor
+) -> tuple[list[list[str]], torch.Tensor]:
+    """Per-block distillation targets ``P_B R D_{A,l}`` ([n, B, d_B]) and B's selected parameters of each block.
+
+    A source output block (``ln_post``/``proj``, after the last residual block) has no residual block of B to
+    predict it: its delta is added to the last block's, so that the targets still sum to ``P_B R D_A``.
+    """
+    matches = [re.search(r"(?:^|\.)resblocks\.(\d+)\.", name) for name in names]
+    if not all(matches):
+        raise ValueError("steer cfd_target='per_block' requires every selected parameter to be in a residual block")
+    block_ids = [int(match.group(1)) for match in matches]
+    num_blocks = max(block_ids) + 1
+    groups = [[name for name, block in zip(names, block_ids, strict=True) if block == b] for b in range(num_blocks)]
+    if not all(groups) or delta_a_blocks.shape[1] not in {num_blocks, num_blocks + 1}:
+        raise ValueError(
+            f"steer cfd_target='per_block' needs parameters in every residual block of B and matching source blocks: "
+            f"B selects blocks {sorted(set(block_ids))}, A has {delta_a_blocks.shape[1]} block deltas"
+        )
+    deltas = delta_a_blocks[:, :num_blocks].clone()
+    if delta_a_blocks.shape[1] == num_blocks + 1:
+        deltas[:, -1] += delta_a_blocks[:, -1]
+    return groups, deltas @ logit_map.T @ p_b.T
+
+
 def _group_blocks_concat(blocks: Mapping[int, torch.Tensor], num_groups: int) -> dict[int, torch.Tensor]:
     """Group B blocks into ``num_groups`` consecutive groups by concatenation (ported from data.py)."""
     if num_groups <= 0:
@@ -1960,12 +1985,31 @@ class SteerRebase:
             raise ValueError("steer cfd_* options require stage_2_strategy='closed_form_distillation'")
         unknown_cfd_options = cfd_options.keys() - {
             "parameter_mask", "solver", "gamma", "gamma_grid", "gram_max_memory_gb", "compute_dtype", "input_chunk",
-            "task_vector_dir", "gram_workers", "kfac_probes", "kfac_variant",
+            "task_vector_dir", "gram_workers", "kfac_probes", "kfac_variant", "target", "gram_method",
+            "projection_dim", "projection_seed", "projection_type",
         }
         if unknown_cfd_options:
             raise ValueError(f"Unknown closed-form distillation options: {sorted(unknown_cfd_options)}")
         if cfd_options.keys() & {"kfac_probes", "kfac_variant"} and cfd_options.get("solver") != "kfac":
             raise ValueError("steer cfd_kfac_* options require cfd_solver='kfac'")
+        projected = cfd_options.get("solver") == "dual_projected"
+        if not projected and cfd_options.keys() & {"projection_dim", "projection_seed", "projection_type"}:
+            raise ValueError("steer cfd_projection_* options require cfd_solver='dual_projected'")
+        if projected:
+            dim = cfd_options.get("projection_dim")
+            if isinstance(dim, bool) or not isinstance(dim, int) or dim < 1:
+                raise ValueError("steer cfd_solver='dual_projected' requires a positive integer cfd_projection_dim")
+        cfd_target = cfd_options.get("target", "global")
+        if cfd_target not in {"global", "per_block"}:
+            raise ValueError("steer cfd_target must be 'global' or 'per_block'")
+        cfd_per_block = closed_form and cfd_target == "per_block"
+        if cfd_per_block and cfd_options.get("solver") != "kfac":
+            raise ValueError("steer cfd_target='per_block' requires cfd_solver='kfac'")
+        if cfd_per_block and (feature_regime not in {"linear", "integrated"} or block_granularity != "residual"):
+            raise ValueError(
+                "steer cfd_target='per_block' requires feature_regime='linear' or 'integrated' and "
+                "block_granularity='residual' (it needs one source delta per residual block)"
+            )
         gamma_grid = cfd_options.get("gamma_grid")
         if gamma_grid is not None:
             if not isinstance(gamma_grid, (list, tuple)) or not gamma_grid or any(
@@ -2069,7 +2113,7 @@ class SteerRebase:
         # standard regime). block_ridge_input="final" feeds every block ridge
         # B's final feature, so B's block activations are not needed.
         final_input = block_ridge_input == "final"
-        need_source_blocks = stage_2_strategy == "block_ridge"
+        need_source_blocks = stage_2_strategy == "block_ridge" or cfd_per_block
         need_target_blocks = stage_2_strategy in {"block_ridge", "concat_ridge"} and not final_input
         # Only strategies reading B's blocks see token-pooled activations; every
         # other strategy shares the mean-pooled cache, whose tensors are identical for it.
@@ -2308,7 +2352,7 @@ class SteerRebase:
         )
         # A's per-block deltas on the test split feed only block_ridge_diagnostics; in the integrated
         # regime they cost K * num_blocks JVPs per batch, so they are skipped unless that is requested.
-        test_need_source_blocks = need_source_blocks and (block_ridge_diagnostics or not integrated)
+        test_need_source_blocks = need_source_blocks and not closed_form and (block_ridge_diagnostics or not integrated)
         test_data = _load_or_compute_split(
             feature_cache_dir=feature_cache_dir,
             source_tag=source_tag,
@@ -2478,13 +2522,24 @@ class SteerRebase:
                 "train support",
                 description="closed_form_distillation: recomputed target features",
             )
+            block_names, block_targets, block_sum_gap = None, None, None
+            if cfd_per_block:
+                block_names, block_targets = _cfd_block_targets(
+                    names, train_data["delta_A_blocks"][selected].double(), logit_map, p_b
+                )
+                block_sum_gap = float((block_targets.sum(1) - train_target).norm() / train_target.norm().clamp_min(1e-150))
             distiller = cfd.ClosedFormDistiller(
                 operator,
-                train_target,
+                train_target if block_targets is None else block_targets,
+                block_names=block_names,
                 solver=cfd_options.get("solver", "auto"),
                 gram_max_memory_gb=cfd_options.get("gram_max_memory_gb", 16.0),
                 compute_dtype=cfd_options.get("compute_dtype", "float32"),
                 gram_workers=cfd_options.get("gram_workers", 1),
+                gram_method=cfd_options.get("gram_method", "auto"),
+                projection_dim=cfd_options.get("projection_dim"),
+                projection_seed=cfd_options.get("projection_seed", seed if cfd_options.get("solver") == "dual_projected" else 0),
+                projection_type=cfd_options.get("projection_type", "gaussian_orthogonal"),
                 kfac_probes=cfd_options.get("kfac_probes"),
                 kfac_seed=seed,
                 kfac_variant=cfd_options.get("kfac_variant", "ggn"),
@@ -2598,6 +2653,8 @@ class SteerRebase:
                     diagnostics = dict(metrics)
                     delta = {name: value.detach().cpu().contiguous().clone() for name, value in result.delta.items()}
             diagnostics["cfd_radial_fraction"] = cfd.radial_fraction(support_features, train_target)
+            if block_sum_gap is not None:
+                diagnostics["cfd_block_target_sum_gap"] = block_sum_gap
             if gamma_grid is not None:
                 diagnostics["stage0_val_acc"] = baseline_val
                 diagnostics["cfd_gamma_trials"] = trials

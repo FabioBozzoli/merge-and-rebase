@@ -1893,3 +1893,175 @@ def test_steer_integrated_regime_end_to_end_and_cache_per_k(tmp_path, monkeypatc
                         integration_batch_size=2, stage_2_strategy="block_ridge")
     with pytest.raises(ValueError, match="block_ridge requires"):
         _prepare_tiny_steer(tmp_path, clfs, task="TaskI", loaders=loaders, feature_regime="standard", stage_2_strategy="block_ridge")
+
+
+def _tiny_cfd(tmp_path, clfs, loaders, *, task="TaskCfd", **params):
+    params.setdefault("cfd_parameter_mask", ["fc.weight"])  # the tiny visual has no open_clip `mlp.c_proj`
+    return _prepare_tiny_steer(
+        tmp_path, clfs, task=task, loaders=loaders, feature_regime="standard",
+        stage_2_strategy="closed_form_distillation", **params,
+    )
+
+
+def test_closed_form_distillation_uses_the_global_ridge_target_exactly(tmp_path, monkeypatch) -> None:
+    from merge_and_rebase.rebase.methods import closed_form_distillation as cfd
+
+    torch.manual_seed(21)
+    clfs = _tiny_steer_models()
+    loaders = _tiny_loaders()
+
+    seen_ridge: dict[str, torch.Tensor] = {}
+    original_ridge = steer_mod._ridge
+
+    def spy_ridge(features, targets, regularization):
+        seen_ridge["features"], seen_ridge["targets"] = features.clone(), targets.clone()
+        return original_ridge(features, targets, regularization)
+
+    monkeypatch.setattr(steer_mod, "_ridge", spy_ridge)
+    _prepare_tiny_steer(
+        tmp_path / "gr", clfs, task="TaskCfd", loaders=loaders, feature_regime="standard", stage_2_strategy="global_ridge"
+    )
+
+    seen_cfd: dict[str, torch.Tensor] = {}
+    original_distiller = cfd.ClosedFormDistiller
+
+    class SpyDistiller(original_distiller):
+        def __init__(self, operator, target, **kwargs):
+            seen_cfd["target"] = target.clone()
+            seen_cfd["features"] = operator.forward().detach().clone()
+            super().__init__(operator, target, **kwargs)
+
+    monkeypatch.setattr(cfd, "ClosedFormDistiller", SpyDistiller)
+    prepared = _tiny_cfd(tmp_path / "cfd", clfs, loaders, cfd_gamma=1e-3)
+    assert torch.equal(seen_cfd["target"], seen_ridge["targets"])  # bit-identical Y = P_B R D_A, same rows/order
+    torch.testing.assert_close(seen_cfd["features"].double(), seen_ridge["features"], atol=1e-5, rtol=1e-5)  # same f_B[support]
+    diag = prepared["diagnostics"]
+    assert diag["cfd_solver"] == "dual" and diag["cfd_n"] == 8 * 5
+    assert 0.0 <= diag["cfd_radial_fraction"] <= 1.0
+    assert set(prepared["cfd_delta"]) == {f"transformer.resblocks.{i}.fc.weight" for i in range(3)}
+
+
+def test_closed_form_distillation_live_eval_is_the_merged_nonlinear_receiver(tmp_path) -> None:
+    torch.manual_seed(22)
+    clfs = _tiny_steer_models()
+    loaders = _tiny_loaders()
+    target = clfs[2]
+    before = {n: p.detach().clone() for n, p in target.model.visual.named_parameters()}
+    prepared = _tiny_cfd(tmp_path, clfs, loaders, cfd_gamma=1e-3, cfd_task_vector_dir=str(tmp_path / "tv"))
+    assert all(torch.equal(p, before[n]) for n, p in target.model.visual.named_parameters())  # prepare never touches B
+
+    x = next(iter(loaders.test))[0]
+    with steer_correction_context(target, prepared, alpha=1.0):
+        live = target.model.encode_image(x).detach()
+        inside = {n: p.detach().clone() for n, p in target.model.visual.named_parameters()}
+    assert all(torch.equal(p, before[n]) for n, p in target.model.visual.named_parameters())  # restored exactly
+    for n, p in inside.items():
+        if n in prepared["cfd_delta"]:
+            torch.testing.assert_close(p - before[n], prepared["cfd_delta"][n], atol=1e-6, rtol=1e-5)
+        else:
+            assert torch.equal(p, before[n]), n  # unselected parameters unchanged
+
+    merged = _make_tiny_clf(depth=3)
+    merged.load_state_dict(target.state_dict())
+    with torch.no_grad():
+        for n, p in merged.model.visual.named_parameters():
+            if n in prepared["cfd_delta"]:
+                p.add_(prepared["cfd_delta"][n])
+        plain = merged.model.encode_image(x)  # ordinary forward on the merged checkpoint, no steer machinery
+    torch.testing.assert_close(live, plain, atol=1e-6, rtol=1e-5)
+
+    with steer_correction_context(target, prepared, alpha=0.0):
+        zero = target.model.encode_image(x).detach()
+    torch.testing.assert_close(zero, target.model.encode_image(x).detach(), atol=1e-6, rtol=1e-5)
+
+    path = next((tmp_path / "tv").glob("*.pt"))
+    from merge_and_rebase.rebase.methods import closed_form_distillation as cfd
+
+    saved, meta = cfd.load_task_vector(path)
+    assert set(saved) == {f"visual.{n}" for n in prepared["cfd_delta"]} and meta["task"] == "TaskCfd"
+    assert prepared["diagnostics"]["stage2_test_acc"] is not None
+
+
+def test_closed_form_distillation_validation_and_errors(tmp_path) -> None:
+    import pytest
+
+    from merge_and_rebase.rebase.methods import closed_form_distillation as cfd
+
+    clfs, loaders = _tiny_steer_models(), _tiny_loaders()
+    with pytest.raises(ValueError, match="selected no parameter"):  # mask matching nothing
+        _tiny_cfd(tmp_path, clfs, loaders, cfd_parameter_mask=["no_such_layer.weight"])
+    with pytest.raises(ValueError, match=r"cfd_\* options require stage_2_strategy='closed_form_distillation'"):
+        _prepare_tiny_steer(tmp_path, clfs, task="TaskX", loaders=loaders, feature_regime="standard",
+                            stage_2_strategy="global_ridge", cfd_gamma=1.0)
+    with pytest.raises(ValueError, match="closed_form_distillation requires"):
+        _tiny_cfd(tmp_path, clfs, loaders, correction_space="logit")
+    with pytest.raises(ValueError, match="ridge gamma must be > 0"):
+        _tiny_cfd(tmp_path, clfs, loaders, cfd_gamma=0.0)
+    with pytest.raises(ValueError, match="solver must be"):
+        _tiny_cfd(tmp_path, clfs, loaders, cfd_solver="cg")
+    with pytest.raises(cfd.GramMemoryError):
+        _tiny_cfd(tmp_path, clfs, loaders, cfd_gram_max_memory_gb=1e-9)
+
+
+def test_closed_form_distillation_kfac_solver_is_opt_in_and_runs(tmp_path) -> None:
+    import pytest
+
+    torch.manual_seed(23)
+    clfs, loaders = _tiny_steer_models(), _tiny_loaders()
+    prepared = _tiny_cfd(tmp_path, clfs, loaders, cfd_gamma=1e-2, cfd_solver="kfac", cfd_kfac_probes=16)
+    diag = prepared["diagnostics"]
+    assert diag["cfd_solver"] == "kfac" and diag["cfd_approximate"] is True and diag["cfd_kfac_probes"] == 16
+    assert all(torch.isfinite(t).all() for t in prepared["cfd_delta"].values())
+    exact = _tiny_cfd(tmp_path / "e", clfs, loaders, cfd_gamma=1e-2)
+    assert exact["diagnostics"]["cfd_solver"] == "dual" and exact["diagnostics"]["cfd_approximate"] is False  # auto: exact
+    with pytest.raises(ValueError, match="require cfd_solver='kfac'"):
+        _tiny_cfd(tmp_path, clfs, loaders, cfd_solver="dual", cfd_kfac_probes=4)
+    with pytest.raises(ValueError, match="positive integer"):
+        _tiny_cfd(tmp_path, clfs, loaders, cfd_solver="kfac", cfd_kfac_probes=0)
+
+
+def test_cfd_block_targets_fold_the_source_output_block_into_the_last_one() -> None:
+    names = ["transformer.resblocks.0.mlp.c_proj.weight", "transformer.resblocks.1.mlp.c_proj.weight"]
+    deltas = torch.randn(4, 3, 5, dtype=torch.float64)  # two residual blocks + the output block
+    logit_map, p_b = torch.randn(2, 5, dtype=torch.float64), torch.randn(5, 2, dtype=torch.float64)
+    groups, targets = steer_mod._cfd_block_targets(names, deltas, logit_map, p_b)
+    assert groups == [[names[0]], [names[1]]] and targets.shape == (4, 2, 5)
+    torch.testing.assert_close(targets[:, 0], deltas[:, 0] @ logit_map.T @ p_b.T)
+    torch.testing.assert_close(targets.sum(1), deltas.sum(1) @ logit_map.T @ p_b.T)
+
+
+def test_closed_form_distillation_per_block_targets(tmp_path) -> None:
+    import pytest
+
+    torch.manual_seed(24)
+    clfs, loaders = _tiny_steer_models(), _tiny_loaders()
+    common = dict(
+        task="TaskPB", loaders=loaders, feature_regime="linear", stage_2_strategy="closed_form_distillation",
+        cfd_parameter_mask=["fc.weight"], cfd_target="per_block",
+    )
+    prepared = _prepare_tiny_steer(tmp_path, clfs, cfd_solver="kfac", cfd_gamma=1e-2, **common)
+    diag = prepared["diagnostics"]
+    assert diag["cfd_target_split"] == "per_block" and len(diag["cfd_block_reconstruction_rel_errors"]) == 3
+    assert diag["cfd_block_target_sum_gap"] < 1e-3
+    assert all(torch.isfinite(t).all() for t in prepared["cfd_delta"].values())
+    with pytest.raises(ValueError, match="requires cfd_solver='kfac'"):
+        _prepare_tiny_steer(tmp_path, clfs, cfd_solver="dual", **common)
+
+
+def test_closed_form_distillation_dual_projected_runs_through_steer(tmp_path) -> None:
+    import pytest
+
+    torch.manual_seed(23)
+    clfs, loaders = _tiny_steer_models(), _tiny_loaders()
+    prepared = _tiny_cfd(tmp_path, clfs, loaders, cfd_gamma=1e-2, cfd_solver="dual_projected", cfd_projection_dim=2)
+    diag = prepared["diagnostics"]
+    assert diag["cfd_solver"] == "dual_projected" and diag["cfd_approximate"] is True and diag["cfd_projection_dim"] == 2
+    assert diag["cfd_projection_type"] == "gaussian_orthogonal"
+    assert all(torch.isfinite(t).all() for t in prepared["cfd_delta"].values())
+    for bad, message in (
+        (dict(cfd_solver="dual", cfd_projection_dim=2), "require cfd_solver='dual_projected'"),
+        (dict(cfd_solver="dual_projected"), "positive integer cfd_projection_dim"),
+        (dict(cfd_solver="dual_projected", cfd_projection_dim=True), "positive integer cfd_projection_dim"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            _tiny_cfd(tmp_path / "bad", clfs, loaders, **bad)

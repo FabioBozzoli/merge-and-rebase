@@ -1521,6 +1521,12 @@ def main() -> None:
 
                 baseline_test_accs.append(_eval_baseline_task("test", idx, baseline_alpha))
 
+                if steer_mode:
+                    # steer has no weight-space delta (rebased_deltas is empty): the correction is applied by
+                    # steer_correction_context inside _eval_rebased_task_indices. Without this branch the test
+                    # rerun evaluated the untouched target, i.e. the zero-shot model, whatever alpha was selected.
+                    rebase_test_accs.append(_eval_rebased_task_indices("test", [idx], rebase_alpha)[idx])
+                    continue
                 rebase_sd_task = axpy_state_dict(target_base_sd, rebased_deltas[idx], alpha=rebase_alpha)
                 _load_into_target_model(rebase_sd_task)
                 del rebase_sd_task

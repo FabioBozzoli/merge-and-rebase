@@ -16,12 +16,14 @@ The normal equations give two equivalent closed forms (``n = m d``):
 
 ``J`` is *never* materialized: it only exists through the two matrix-free operators ``J v`` (forward-mode,
 ``torch.func.jvp``) and ``J^T u`` (reverse-mode, ``torch.func.vjp``) of :class:`MaskedJacobian`. The Gram
-matrix, however, is dense and built column by column from those operators (``K_p e_i = J^T (J e_i)``,
-``K_d e_i = J (J^T e_i)``) and solved with ``torch.linalg.solve``: no iterative solver, sketch or low-rank
-approximation is used anywhere. Avoiding ``J`` does **not** avoid the cost of the dense Gram matrix, see
+matrix, however, is dense. The primal one is built column by column from those operators (``K_p e_i = J^T (J e_i)``).
+The dual one is assembled from the per-token layer factors when the mask only holds ``nn.Linear`` parameters
+(``gram_method``, exact and checked against the operators), else column by column (``K_d e_i = J (J^T e_i)``).
+Both are solved directly, without iterative solvers. Avoiding ``J`` does **not** avoid the cost of the dense Gram matrix, see
 ``docs/closed_form_distillation.md`` for the complexity and memory budget.
 
-``solver="kfac"`` is the one *approximate*, opt-in exception (never chosen by ``auto``): the primal system is
+Two solvers are opt-in and never chosen by ``auto``. ``solver="dual_projected"`` sketches the output space with a
+few orthonormal directions per example (approximate below ``projection_dim = d``). ``solver="kfac"`` is approximate: the primal system is
 solved with the per-layer factors collected by the fine-tuning K-FAC/GGN implementation.
 ``J^T Y`` stays exact.
 
@@ -35,6 +37,7 @@ import math
 import os
 import re
 import shutil
+import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
@@ -555,6 +558,218 @@ class KfacPreconditioner:
 
 
 # --------------------------------------------------------------------------
+# Dual Gram from per-token factors (exact, nn.Linear weights / biases)
+# --------------------------------------------------------------------------
+
+GRAM_METHODS = ("auto", "tokens", "columns")
+
+#: largest accepted ``||K v - J J^T v|| / ||J J^T v||`` of the assembled Gram (float32 operators reach ~3e-4).
+GRAM_CHECK_TOLERANCE = 1e-2
+
+
+class TokenGramUnsupported(RuntimeError):
+    """The token-factor assembly does not apply to this receiver / mask (or does not fit in memory)."""
+
+
+def _available_host_bytes() -> int:
+    try:
+        with open("/proc/meminfo") as handle:
+            for line in handle:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return 16 * 2**30
+
+
+PROJECTION_TYPES = ("gaussian_orthogonal", "coordinate")
+
+
+def output_projections(m: int, d: int, k: int, *, projection_type: str = "gaussian_orthogonal", seed: int = 0) -> torch.Tensor:
+    """``S`` as ``[m, d, k]`` (float64, CPU): one ``d x k`` projection per example with ``S_i^T S_i = (d/k) I``.
+
+    ``gaussian_orthogonal``: Haar-distributed orthonormal columns (QR of a Gaussian, ``diag(R) > 0``);
+    ``coordinate``: ``k`` distinct output coordinates drawn at random. Both are scaled by ``sqrt(d/k)``. The draw
+    depends only on ``seed`` and on the example index.
+    """
+    if projection_type not in PROJECTION_TYPES:
+        raise ValueError(f"projection_type must be one of {PROJECTION_TYPES}, got {projection_type!r}")
+    if isinstance(k, bool) or not isinstance(k, int) or not 1 <= k <= d:
+        raise ValueError(f"projection_dim must be an integer in [1, {d}], got {k!r}")
+    generator = torch.Generator().manual_seed(int(seed))
+    out = torch.empty(m, d, k, dtype=torch.float64)
+    for i in range(m):
+        if projection_type == "coordinate":
+            columns = torch.zeros(d, k, dtype=torch.float64)
+            columns[torch.randperm(d, generator=generator)[:k], torch.arange(k)] = 1.0
+        else:
+            q, r = torch.linalg.qr(torch.randn(d, k, generator=generator, dtype=torch.float64))
+            columns = q * torch.where(r.diagonal() < 0, -1.0, 1.0)
+        out[i] = columns
+    return out * math.sqrt(d / k)
+
+
+def _token_dual_gram(
+    op: MaskedJacobian,
+    dtype: torch.dtype,
+    factor_memory_gb: float | None = None,
+    projections: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """``K = J J^T`` (``[md, md]``, on CPU) from per-token layer inputs ``a`` and output Jacobians ``g``.
+
+    A linear layer used once per forward has ``J_i = sum_t g_it (x) a_it`` with ``g_it = d f_i / d z_it in R^{d x out}``,
+    hence ``K_ij = sum_layers sum_{t,s} (a_it . a_js [+ 1 if the bias is selected]) g_it g_js^T``. Nothing is
+    approximated. It costs ``d`` backward passes per input chunk and layer group instead of one VJP + JVP per column.
+    ``a`` and ``g`` live on the host (``m d T out`` numbers per layer); as many layers per sweep as fit are processed.
+
+    With ``projections`` ``S`` (``[m, d, k]``) the backward cotangents are the columns of ``S_i`` instead of the ``d``
+    output coordinates, ``g_it`` is ``k x out`` and the result is ``S^T J J^T S`` (``[mk, mk]``) after ``k`` backward
+    passes per chunk and layer group.
+    """
+    layers: dict[str, list] = {}  # module name -> [module, has weight, has bias]
+    for name in op.layout.names:
+        owner, _, parameter = name.rpartition(".")
+        module = op.module.get_submodule(owner)
+        if not isinstance(module, nn.Linear) or parameter not in {"weight", "bias"}:
+            raise TokenGramUnsupported(f"{name!r} is not the weight or bias of an nn.Linear")
+        layers.setdefault(owner, [module, False, False])[1 if parameter == "weight" else 2] = True
+    if len({id(entry[0]) for entry in layers.values()}) != len(layers):
+        raise TokenGramUnsupported("an nn.Linear module is shared under several names")
+
+    m = op.num_examples
+    d = op.output_dim if projections is None else int(projections.shape[2])  # width of the backward cotangents
+    selected = {name: value.detach().requires_grad_() for name, value in op.base.items()}
+    captured: dict[str, list] = {}
+
+    def record(key: str):
+        def hook(_module, inputs, output):
+            captured.setdefault(key, []).append((inputs[0].detach(), output))
+        return hook
+
+    def run(x: torch.Tensor, keys: Sequence[str]) -> torch.Tensor:
+        captured.clear()
+        handles = [layers[k][0].register_forward_hook(record(k)) for k in keys]
+        try:
+            features = op._chunk_forward(selected, x)
+        finally:
+            for handle in handles:
+                handle.remove()
+        for k in keys:
+            if len(captured.get(k, ())) != 1:
+                raise TokenGramUnsupported(f"{k!r} must be called exactly once per forward, got {len(captured.get(k, ()))}")
+        return features
+
+    # Token layout of every layer, read from a one-image forward (a batch may have as many images as tokens).
+    keys = list(layers)
+    shapes: dict[str, tuple[int | None, int, int, int]] = {}  # name -> (batch axis, tokens, in, out)
+    with torch.no_grad(), forward_ad_safe_attention_context(op.device):
+        run(op.inputs[:1], keys)
+    for k in keys:
+        a, z = captured[k][0]
+        if a.ndim == 2 and a.shape[0] == 1:
+            axis, tokens = None, 1
+        elif a.ndim == 3 and 1 in a.shape[:2]:
+            axis = None if a.shape[:2] == (1, 1) else (0 if a.shape[0] == 1 else 1)
+            tokens = a.shape[0] * a.shape[1]
+        else:
+            raise TokenGramUnsupported(f"cannot identify the batch and token axes of {k!r}: {tuple(a.shape)}")
+        shapes[k] = (axis, tokens, a.shape[-1], z.shape[-1])
+    captured.clear()
+
+    def batch_first(tensor: torch.Tensor, key: str, batch: int) -> torch.Tensor:
+        axis, tokens = shapes[key][:2]
+        if tensor.ndim == 2:
+            return tensor[:, None]
+        if axis is None:  # one token: the batch axis is the one of size ``batch``
+            axis = 0 if tensor.shape[0] == batch else 1
+        out = tensor if axis == 0 else tensor.transpose(0, 1)
+        if out.shape[:2] != (batch, tokens):
+            raise TokenGramUnsupported(f"unexpected shape {tuple(tensor.shape)} for {key!r} with batch {batch}")
+        return out
+
+    item = torch.empty((), dtype=op.output_dtype).element_size()
+    cost = {k: m * shapes[k][1] * (d * shapes[k][3] + shapes[k][2]) * item for k in keys}
+    budget = (
+        factor_memory_gb * 2**30
+        if factor_memory_gb is not None
+        else 0.6 * _available_host_bytes() - gram_memory_bytes(m * d, dtype)
+    )
+    if max(cost.values()) > budget:
+        raise TokenGramUnsupported(
+            f"the factors of one layer need {max(cost.values()) / 2**30:.1f} GiB of host memory "
+            f"(budget {max(budget, 0) / 2**30:.1f} GiB)"
+        )
+    groups: list[list[str]] = [[]]
+    for k in keys:
+        if groups[-1] and sum(cost[j] for j in groups[-1]) + cost[k] > budget:
+            groups.append([])
+        groups[-1].append(k)
+
+    gram = torch.zeros(m * d, m * d, dtype=dtype)
+    step = max(s.stop - s.start for s in op._slices)
+    for index, group in enumerate(groups, start=1):
+        a_all = {k: torch.empty(m, shapes[k][1], shapes[k][2], dtype=op.output_dtype) for k in group if layers[k][1]}
+        g_all = {k: torch.empty(m, d, shapes[k][1], shapes[k][3], dtype=op.output_dtype) for k in group}
+        for start in range(0, m, step):
+            sl = slice(start, min(start + step, m))
+            batch = sl.stop - sl.start
+            with torch.enable_grad(), forward_ad_safe_attention_context(op.device):
+                features = run(op.inputs[sl], group)
+                outputs = [captured[k][0][1] for k in group]
+                if projections is not None:
+                    cotangents = projections[sl].to(device=op.device, dtype=features.dtype)
+                for coordinate in range(d):
+                    keep = coordinate + 1 < d
+                    if projections is None:
+                        grads = torch.autograd.grad(features[:, coordinate].sum(), outputs, retain_graph=keep)
+                    else:
+                        grads = torch.autograd.grad(features, outputs, cotangents[:, :, coordinate], retain_graph=keep)
+                    for k, grad in zip(group, grads, strict=True):
+                        g_all[k][sl, coordinate] = batch_first(grad, k, batch).to(op.output_dtype).cpu()
+            for k in a_all:
+                a_all[k][sl] = batch_first(captured[k][0][0], k, batch).to(op.output_dtype).cpu()
+            captured.clear()
+            del features, outputs, grads
+
+        for k in group:
+            _, has_weight, has_bias = layers[k]
+            a = a_all[k].to(op.device) if has_weight else None
+            tokens, out = shapes[k][1], shapes[k][3]
+            chunk = m
+            if op.device.type == "cuda":
+                free = torch.cuda.mem_get_info(op.device)[0]
+                free += torch.cuda.memory_reserved(op.device) - torch.cuda.memory_allocated(op.device)
+                chunk = max(1, min(m, int(free // (4 * d * tokens * out * item))))
+            for i0 in range(0, m, chunk):
+                g_i = g_all[k][i0:i0 + chunk].to(op.device)
+                for j0 in range(i0, m, chunk):
+                    g_j = g_i if j0 == i0 else g_all[k][j0:j0 + chunk].to(op.device)
+                    for ii in range(g_i.shape[0]):
+                        i = i0 + ii
+                        left = g_i[ii].reshape(d, -1)
+                        for jj in range(ii if j0 == i0 else 0, g_j.shape[0]):
+                            j = j0 + jj
+                            if has_weight:
+                                similarity = a[i] @ a[j].T + (1.0 if has_bias else 0.0)
+                            else:
+                                similarity = torch.ones(tokens, tokens, dtype=op.output_dtype, device=op.device)
+                            right = torch.matmul(similarity, g_j[jj]).reshape(d, -1)
+                            block = (left @ right.T).to(dtype).cpu()
+                            rows, cols = slice(i * d, (i + 1) * d), slice(j * d, (j + 1) * d)
+                            if i == j:
+                                gram[rows, cols] += 0.5 * (block + block.T)
+                            else:
+                                gram[rows, cols] += block
+                                gram[cols, rows] += block.T
+                    del g_j
+                del g_i
+            del a, g_all[k]
+            a_all.pop(k, None)
+        print(f"[cfd] token Gram: layer group {index}/{len(groups)} done", flush=True)
+    return gram
+
+
+# --------------------------------------------------------------------------
 # Memory model, Gram matrices and closed-form solvers
 # --------------------------------------------------------------------------
 
@@ -660,16 +875,39 @@ class ClosedFormDistiller:
         kfac_variant: str = "ggn",
         gram_workers: int = 1,
         block_names: Sequence[Sequence[str]] | None = None,
+        gram_method: str = "auto",
+        gram_factor_memory_gb: float | None = None,
+        projection_dim: int | None = None,
+        projection_seed: int = 0,
+        projection_type: str = "gaussian_orthogonal",
     ) -> None:
-        """``block_names`` (K-FAC only) splits the problem into one independent ridge per block of parameters:
+        """``gram_method`` (dual solver): ``"tokens"`` assembles ``J J^T`` from per-token layer factors (nn.Linear only,
+        verified against one operator product), ``"columns"`` builds it column by column from JVP/VJP, ``"auto"`` uses
+        ``"tokens"`` when it applies (single worker) and ``"columns"`` otherwise. ``gram_factor_memory_gb`` bounds the
+        host memory of the factors (default: 60% of the available memory minus the Gram).
+
+        ``solver="dual_projected"`` (opt-in) solves ``(S^T J J^T S + m gamma I) alpha = S^T y`` with the per-example
+        projections of :func:`output_projections` and returns ``delta = J^T S alpha``. It is the exact dual solution
+        for ``projection_dim = d`` and an approximation below.
+
+        ``block_names`` (K-FAC only) splits the problem into one independent ridge per block of parameters:
         ``target`` is then ``[m, B, d]`` and block ``b`` solves
         ``(1/m)||J_b delta_b - target[:, b]||^2 + gamma ||delta_b||^2`` with ``J_b`` the Jacobian of the final
         output with respect to ``block_names[b]``. The K-FAC factors are collected once and shared.
         """
         if kfac_variant not in KFAC_VARIANTS:
             raise ValueError(f"kfac_variant must be one of {KFAC_VARIANTS}")
-        if solver not in {"auto", "primal", "dual", "kfac"}:
-            raise ValueError("closed_form_distillation solver must be 'auto', 'primal', 'dual' or 'kfac'")
+        if solver not in {"auto", "primal", "dual", "dual_projected", "kfac"}:
+            raise ValueError("closed_form_distillation solver must be 'auto', 'primal', 'dual', 'dual_projected' or 'kfac'")
+        if solver != "dual_projected" and (
+            projection_dim is not None or projection_seed != 0 or projection_type != "gaussian_orthogonal"
+        ):
+            raise ValueError("projection_dim, projection_seed and projection_type require solver='dual_projected'")
+        if solver == "dual_projected":
+            if projection_dim is None:
+                raise ValueError("solver='dual_projected' requires projection_dim")
+            if gram_workers != 1 or gram_method == "columns":
+                raise ValueError("solver='dual_projected' needs gram_workers=1 and the token-factor Gram")
         if kfac_probes is not None and solver != "kfac":
             raise ValueError("kfac_probes is only supported with solver='kfac'")
         if gram_max_memory_gb <= 0:
@@ -709,6 +947,14 @@ class ClosedFormDistiller:
         self.kfac_probes, self.kfac_seed = kfac_probes, int(kfac_seed)
         self.kfac_variant = "ggn" if kfac_variant == "expand" else kfac_variant
         self.gram_workers = gram_workers
+        if gram_method not in GRAM_METHODS:
+            raise ValueError(f"gram_method must be one of {GRAM_METHODS}")
+        if gram_method == "tokens" and (self.solver != "dual" or gram_workers != 1):
+            raise ValueError("gram_method='tokens' requires the dual solver and gram_workers=1")
+        self.gram_method = gram_method
+        self.gram_factor_memory_gb = gram_factor_memory_gb
+        self._gram_method_used: str | None = None
+        self._gram_check: float | None = None
         if self.solver == "kfac":
             if isinstance(gram_workers, bool) or not isinstance(gram_workers, int) or gram_workers != 1:
                 raise ValueError("parallel Gram construction is only supported with the dense solvers")
@@ -717,6 +963,15 @@ class ClosedFormDistiller:
             self.peak_bytes = KFAC_PEAK_COPIES * self.gram_bytes
         else:
             self.gram_size = self.p if self.solver == "primal" else self.n
+            if self.solver == "dual_projected":
+                if (isinstance(projection_dim, bool) or not isinstance(projection_dim, int)
+                        or not 1 <= projection_dim <= operator.output_dim):
+                    raise ValueError(
+                        f"projection_dim must be an integer in [1, {operator.output_dim}], got {projection_dim!r}"
+                    )
+                if projection_type not in PROJECTION_TYPES:
+                    raise ValueError(f"projection_type must be one of {PROJECTION_TYPES}, got {projection_type!r}")
+                self.gram_size = self.m * projection_dim
             if isinstance(gram_workers, bool) or not isinstance(gram_workers, int) or not 1 <= gram_workers <= self.gram_size:
                 raise ValueError(f"gram_workers must be an integer in [1, {self.gram_size}]")
             if gram_workers > 1 and operator.device.type not in {"cpu", "cuda"}:
@@ -725,6 +980,11 @@ class ClosedFormDistiller:
                 raise ValueError(f"parallel Gram construction requires {gram_workers} visible CUDA devices")
             self.gram_bytes = gram_memory_bytes(self.gram_size, self.dtype)
             self.peak_bytes = SOLVE_PEAK_GRAM_COPIES * self.gram_bytes
+        self.projection_dim = projection_dim
+        self.projection_seed = int(projection_seed)
+        self.projection_type = projection_type
+        self._projections: torch.Tensor | None = None
+        self._projected_target: torch.Tensor | None = None
         self._kfac: KfacPreconditioner | None = None
         self._gram_spectrum_bounds: tuple[float, float] | None = None
         self._gram: torch.Tensor | None = None
@@ -755,6 +1015,20 @@ class ClosedFormDistiller:
         if self._gram is not None:
             return self._gram
         self.check_memory()
+        if self.solver == "dual_projected":  # no column fallback: it would build the full md x md Gram
+            self._gram = self._build_token_gram()
+            self._gram_method_used = "tokens"
+            return self._gram
+        if self.solver == "dual" and self.gram_workers == 1 and self.gram_method != "columns":
+            try:
+                self._gram = self._build_token_gram()
+                self._gram_method_used = "tokens"
+                return self._gram
+            except TokenGramUnsupported as error:
+                if self.gram_method == "tokens":
+                    raise
+                print(f"[cfd] token Gram not used ({error}); building the Gram column by column", flush=True)
+        self._gram_method_used = "columns"
         if self.gram_workers == 1:
             gram = _gram_columns(self.op, self.solver, self.dtype, 0, self.gram_size)
         else:
@@ -763,6 +1037,79 @@ class ClosedFormDistiller:
             gram = 0.5 * (gram + gram.T)
         self._gram = gram
         return gram
+
+    def _build_token_gram(self) -> torch.Tensor:
+        """Token-factor assembly (kept on CPU), checked against ``J J^T v`` for one random ``v``."""
+        started = time.perf_counter()
+        projections = self.projections() if self.solver == "dual_projected" else None
+        gram = _token_dual_gram(self.op, self.dtype, self.gram_factor_memory_gb, projections)
+        generator = torch.Generator().manual_seed(0)
+        v = torch.randn(gram.shape[0], generator=generator, dtype=torch.float64)
+        v /= v.norm()
+        if projections is None:
+            cotangent = v.reshape(self.m, self.op.output_dim)
+        else:
+            cotangent = torch.einsum("mdk,mk->md", projections, v.reshape(self.m, -1))
+        cotangent = cotangent.to(device=self.op.device, dtype=self.op.output_dtype)
+        reference = self.op.jvp(self.op.vjp(cotangent)).double().cpu()
+        if projections is not None:
+            reference = torch.einsum("mdk,md->mk", projections, reference)
+        reference = reference.reshape(-1)
+        product = gram @ v.to(gram.dtype)
+        self._gram_check = float((product.double() - reference).norm() / reference.norm().clamp_min(1e-300))
+        print(f"[cfd] token Gram {gram.shape[0]} x {gram.shape[0]} in {time.perf_counter() - started:.1f}s, "
+              f"check against JVP/VJP: relative error {self._gram_check:.2e}", flush=True)
+        if not self._gram_check <= GRAM_CHECK_TOLERANCE:
+            raise TokenGramUnsupported(
+                f"the token Gram disagrees with J J^T (relative error {self._gram_check:.2e}): the receiver uses a "
+                "selected weight outside its layer call or couples the examples of a batch"
+            )
+        return gram
+
+    def projections(self) -> torch.Tensor:
+        """``S`` of ``dual_projected`` (``[m, d, k]``, CPU float64), drawn once."""
+        if self._projections is None:
+            self._projections = output_projections(
+                self.m, self.op.output_dim, self.projection_dim,
+                projection_type=self.projection_type, seed=self.projection_seed,
+            )
+        return self._projections
+
+    def projected_target(self) -> torch.Tensor:
+        """``Y_r = S^T Y`` (``[m, k]``, CPU float64)."""
+        if self._projected_target is None:
+            self._projected_target = torch.einsum("mdk,md->mk", self.projections(), self.target.double().cpu())
+        return self._projected_target
+
+    def _solve_projected(self, gram: torch.Tensor, ridge: float) -> torch.Tensor:
+        """Cholesky solve of ``(K_r + ridge I) alpha_r = Y_r``; returns the cotangent ``S alpha_r`` as ``[m, d]``."""
+        system = gram.to(self.op.device, copy=True)
+        system.diagonal().add_(ridge)
+        info = torch.empty((), dtype=torch.int32, device=system.device)
+        torch.linalg.cholesky_ex(system, out=(system, info))
+        if int(info) != 0:
+            raise RuntimeError(
+                f"Cholesky of the projected Gram failed (leading minor {int(info)}): use compute_dtype='float64' "
+                "or a larger gamma"
+            )
+        rhs = self.projected_target().reshape(-1, 1).to(system)
+        alpha = torch.cholesky_solve(rhs, system)[:, 0].double().cpu().reshape(self.m, -1)
+        return torch.einsum("mdk,mk->md", self.projections(), alpha).to(self.op.device)
+
+    def _solve_dual_system(self, gram: torch.Tensor, ridge: float) -> torch.Tensor:
+        """Direct solve of ``(K + ridge I) alpha = y`` for a host Gram: one device copy, Cholesky (LU if it fails)."""
+        device = self.op.device
+        y = self.target.reshape(-1, 1)
+        system = gram.to(device, copy=True)
+        system.diagonal().add_(ridge)
+        info = torch.empty((), dtype=torch.int32, device=device)
+        torch.linalg.cholesky_ex(system, out=(system, info))
+        if int(info) == 0:
+            z = torch.linalg.solve_triangular(system, y, upper=False)
+            return torch.linalg.solve_triangular(system.mT, z, upper=True)[:, 0]
+        system.copy_(gram)
+        system.diagonal().add_(ridge)
+        return torch.linalg.solve(system, y)[:, 0]
 
     def _build_parallel_gram(self) -> torch.Tensor:
         size = self.gram_size
@@ -838,17 +1185,35 @@ class ClosedFormDistiller:
             solved = self._kfac.solve(rhs, self.m * float(gamma))
             delta = {n: t.to(dtype=self.op.base[n].dtype) for n, t in solved.items()}
             return ClosedFormResult(delta=delta, info=self.diagnostics(delta, gamma))
-        gram = self.build_gram()
-        system = gram.clone()  # the cached Gram is never modified: other gammas reuse it
-        system.diagonal().add_(self.m * float(gamma))
-        if self.solver == "primal":
-            flat = torch.linalg.solve(system, self._jty_flat().unsqueeze(1)).squeeze(1)
+        gram = self.build_gram()  # never modified: other gammas reuse it
+        ridge = self.m * float(gamma)
+        if self.solver == "dual_projected":
+            flat = self.op.vjp_flat(self._solve_projected(gram, ridge).to(self.dtype)).to(dtype=self.dtype)
+        elif self.solver == "dual" and self._gram_method_used == "tokens":
+            flat = self.op.vjp_flat(self._solve_dual_system(gram, ridge)).to(dtype=self.dtype)
         else:
-            alpha = torch.linalg.solve(system, self.target.reshape(-1, 1)).squeeze(1)
-            flat = self.op.vjp_flat(alpha).to(dtype=self.dtype)
-        del system
+            system = gram.clone()
+            system.diagonal().add_(ridge)
+            if self.solver == "primal":
+                flat = torch.linalg.solve(system, self._jty_flat().unsqueeze(1)).squeeze(1)
+            else:
+                alpha = torch.linalg.solve(system, self.target.reshape(-1, 1)).squeeze(1)
+                flat = self.op.vjp_flat(alpha).to(dtype=self.dtype)
+            del system
         delta = {n: t.to(dtype=self.op.base[n].dtype) for n, t in self.op.layout.unflatten(flat).items()}
         return ClosedFormResult(delta=delta, info=self.diagnostics(delta, gamma))
+
+    def _spectrum_bounds(self, gram: torch.Tensor) -> tuple[float, float]:
+        """Extreme eigenvalues of the dual Gram (diagnostic only): ``nan`` when the device cannot hold the two
+        Gram-sized buffers that ``eigvalsh`` needs."""
+        if self.op.device.type == "cuda":
+            torch.cuda.empty_cache()  # cached blocks of the solve are too fragmented to serve another Gram
+        try:
+            eigenvalues = torch.linalg.eigvalsh(gram.to(self.op.device))
+        except torch.cuda.OutOfMemoryError:
+            print("[cfd] not enough device memory for the Gram spectrum: condition number not computed", flush=True)
+            return float("nan"), float("nan")
+        return float(eigenvalues[0]), float(eigenvalues[-1])
 
     def diagnostics(self, delta: Mapping[str, torch.Tensor], gamma: float) -> dict[str, Any]:
         """Reconstruction quality ``||J delta - Y||`` (linearized) and bookkeeping of the solve."""
@@ -863,7 +1228,9 @@ class ClosedFormDistiller:
         nonzero_target = max(y_norm_sq, 1e-300)
         info = {
             "solver": self.solver,
-            "approximate": self.solver == "kfac",
+            "approximate": self.solver == "kfac" or (
+                self.solver == "dual_projected" and self.projection_dim < self.op.output_dim
+            ),
             "kfac_probes": self.kfac_probes,
             "kfac_variant": self.kfac_variant if self.solver == "kfac" else None,
             "requested_solver": self.requested_solver,
@@ -875,6 +1242,8 @@ class ClosedFormDistiller:
             "compute_dtype": str(self.dtype).removeprefix("torch."),
             "gram_gib": self.gram_bytes / 2**30,
             "gram_workers": self.gram_workers,
+            "gram_method": self._gram_method_used,
+            "gram_check_rel_error": self._gram_check,
             "peak_gib_estimate": self.peak_bytes / 2**30,
             "reconstruction_sq_error": residual_sq,
             "reconstruction_rel_error": math.sqrt(residual_sq / nonzero_target),
@@ -887,6 +1256,15 @@ class ClosedFormDistiller:
             "regularized_curvature_ratio": (pred_norm_sq + regularizer) / alignment if alignment > 0 else None,
             "delta_norm": math.sqrt(delta_sq),
         }
+        if self.solver == "dual_projected":
+            wanted = self.projected_target()
+            got = torch.einsum("mdk,md->mk", self.projections(), pred.cpu())
+            info.update(
+                projection_dim=self.projection_dim,
+                projection_seed=self.projection_seed,
+                projection_type=self.projection_type,
+                projected_reconstruction_rel_error=float((got - wanted).norm() / wanted.norm().clamp_min(1e-150)),
+            )
         info["target_split"] = "global" if self.block_names is None else "per_block"
         if self.block_names is not None:
             errors = []
@@ -907,23 +1285,23 @@ class ClosedFormDistiller:
             )
             if gamma == 0:
                 info["pseudoinverse_eigenvalue_cutoff"] = self._kfac.pseudoinverse_cutoff()
-        elif self.solver == "dual":
+        elif self.solver in {"dual", "dual_projected"}:
             if self._gram_spectrum_bounds is None:
                 # The dual inverse is (J J^T + m gamma I)^-1. Compute its
                 # spectral bounds once and reuse them for each gamma trial.
-                eigenvalues = torch.linalg.eigvalsh(self.build_gram())
-                self._gram_spectrum_bounds = (float(eigenvalues[0]), float(eigenvalues[-1]))
-                del eigenvalues
+                self._gram_spectrum_bounds = self._spectrum_bounds(self.build_gram())
             smallest, largest = self._gram_spectrum_bounds
             smallest += self.m * gamma
             largest += self.m * gamma
             info.update(
-                regularized_eigenvalue_min=smallest,
-                regularized_eigenvalue_max=largest,
+                regularized_eigenvalue_min=None if math.isnan(smallest) else smallest,
+                regularized_eigenvalue_max=None if math.isnan(largest) else largest,
                 regularized_condition_number=largest / smallest if smallest > 0 else None,
-                regularized_matrix_singular=smallest <= 0,
+                regularized_matrix_singular=None if math.isnan(smallest) else smallest <= 0,
                 linear_solve="inverse",
-                condition_number_matrix="J_JT_plus_m_gamma_I",
+                condition_number_matrix=(
+                    "J_JT_plus_m_gamma_I" if self.solver == "dual" else "St_J_JT_S_plus_m_gamma_I"
+                ),
             )
         return info
 
@@ -941,6 +1319,10 @@ def fit_closed_form(
     kfac_seed: int = 0,
     kfac_variant: str = "ggn",
     gram_workers: int = 1,
+    gram_method: str = "auto",
+    projection_dim: int | None = None,
+    projection_seed: int = 0,
+    projection_type: str = "gaussian_orthogonal",
 ) -> ClosedFormResult:
     """One-shot :class:`ClosedFormDistiller` for a single ``gamma``."""
     distiller = ClosedFormDistiller(
@@ -954,6 +1336,10 @@ def fit_closed_form(
         kfac_seed=kfac_seed,
         kfac_variant=kfac_variant,
         gram_workers=gram_workers,
+        gram_method=gram_method,
+        projection_dim=projection_dim,
+        projection_seed=projection_seed,
+        projection_type=projection_type,
     )
     return distiller.solve(gamma)
 

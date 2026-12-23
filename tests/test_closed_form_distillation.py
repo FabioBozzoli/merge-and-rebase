@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from collections import OrderedDict
 
 import pytest
@@ -358,6 +359,52 @@ def test_kfac_is_exact_for_one_layer_one_token_one_example() -> None:
     assert approx.info["solver"] == "kfac" and approx.info["approximate"] is True and exact.info["approximate"] is False
 
 
+class _PerToken(_OneLayer):
+    """The same head applied to every token, outputs concatenated: expand K-FAC is then exact for any (m, T)."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.mlp(x).flatten(1)
+
+
+@pytest.mark.parametrize("m", [1, 2])
+def test_kfac_is_exact_for_per_token_outputs_with_several_tokens(m: int) -> None:
+    torch.manual_seed(0)
+    model = _PerToken().double().eval()
+    x = torch.randn(m, 3, 5, dtype=torch.float64)
+    op = cfd.MaskedJacobian(model, x, cfd.select_parameters(model))
+    a, g, rows = cfd.kfac_ggn_factors(op, dtype=torch.float64)
+    assert rows == m
+    jac = _dense_jacobian(op)
+    pre = cfd.KfacPreconditioner.from_curvature(a, g, rows)
+    torch.testing.assert_close(pre.dense_layer(op.layout.names[0]), jac.T @ jac, rtol=1e-9, atol=1e-11)
+    y = torch.randn(m, op.output_dim, dtype=torch.float64)
+    exact = cfd.fit_closed_form(op, y, gamma=0.05, solver="primal", compute_dtype="float64")
+    approx = cfd.fit_closed_form(op, y, gamma=0.05, solver="kfac", compute_dtype="float64")
+    torch.testing.assert_close(op.layout.flatten(approx.delta), op.layout.flatten(exact.delta))
+
+
+def test_kfac_per_block_targets_solve_each_block_against_its_own_target() -> None:
+    model, x = _make(m=4, depth=2)  # m != 3 tokens: the collector's layout inference stays unambiguous
+    op = _operator(model, x)
+    names = op.layout.names
+    blocks = [[name] for name in names]
+    targets = torch.stack([_target(op, seed=s) for s in range(len(names))], dim=1)
+    gamma = 0.3
+    result = cfd.ClosedFormDistiller(
+        op, targets, solver="kfac", compute_dtype="float64", block_names=blocks
+    ).solve(gamma)
+    for b, name in enumerate(names):
+        alone = cfd.fit_closed_form(op, targets[:, b], gamma=gamma, solver="kfac", compute_dtype="float64")
+        torch.testing.assert_close(result.delta[name], alone.delta[name])
+    assert result.info["target_split"] == "per_block" and len(result.info["block_reconstruction_rel_errors"]) == len(names)
+    with pytest.raises(ValueError, match="only supported with solver='kfac'"):
+        cfd.ClosedFormDistiller(op, targets, solver="dual", block_names=blocks)
+    with pytest.raises(ValueError, match="partitioning"):
+        cfd.ClosedFormDistiller(op, targets, solver="kfac", block_names=blocks[:1])
+    with pytest.raises(ValueError, match="per-block target"):
+        cfd.ClosedFormDistiller(op, targets[:, 0], solver="kfac", block_names=blocks)
+
+
 def test_kfac_curvature_blocks_match_dense_gram_when_exact() -> None:
     model, x = _one_layer(m=1)
     op = _operator(model, x)
@@ -436,7 +483,8 @@ def test_kfac_solve_matches_shared_regularizer_factors_for_sequence_batches() ->
     assert result.info["kfac_variant"] == "ggn"
     num_examples = stats.num_examples_ggT
     for name, rhs in op.vjp(y).items():
-        curvature = torch.kron(stats.ggT[name].contiguous(), stats.aaT[name].contiguous()) / num_examples**2
+        # The collector divides both factors by the T = 3 tokens; the distillation solve restores one of them.
+        curvature = 3 * torch.kron(stats.ggT[name].contiguous(), stats.aaT[name].contiguous()) / num_examples**2
         system = curvature + 0.5 * torch.eye(rhs.numel(), dtype=rhs.dtype)
         expected = torch.linalg.solve(system, rhs.flatten() / num_examples).reshape_as(rhs)
         torch.testing.assert_close(result.delta[name], expected)
@@ -477,3 +525,183 @@ def test_kfac_guards() -> None:
     before = {n: p.detach().clone() for n, p in model.named_parameters()}
     cfd.fit_closed_form(op, _target(op), solver="kfac", compute_dtype="float64", gamma=0.5)
     assert all(torch.equal(p, before[n]) for n, p in model.named_parameters())
+
+
+# --------------------- dual Gram from per-token factors ----------------------
+
+
+class _SeqFirstMLP(nn.Module):
+    """Linear layers over (tokens, batch, channels), as in open_clip's sequence-first towers."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.first = nn.Linear(5, 7)
+        self.last = nn.Linear(7, 4)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = torch.tanh(self.first(x.transpose(0, 1)))
+        return self.last(h).mean(dim=0)
+
+
+def _token_vs_columns(op, y, **kw):
+    fast = cfd.ClosedFormDistiller(op, y, solver="dual", compute_dtype="float64", gram_method="tokens", **kw)
+    slow = cfd.ClosedFormDistiller(op, y, solver="dual", compute_dtype="float64", gram_method="columns")
+    torch.testing.assert_close(fast.build_gram(), slow.build_gram(), atol=1e-11, rtol=1e-10)
+    assert torch.equal(fast.build_gram(), fast.build_gram().T)
+    a, b = fast.solve(0.05), slow.solve(0.05)
+    torch.testing.assert_close(op.layout.flatten(a.delta), op.layout.flatten(b.delta), atol=1e-9, rtol=1e-8)
+    assert a.info["gram_method"] == "tokens" and b.info["gram_method"] == "columns"
+    assert a.info["gram_check_rel_error"] < 1e-10
+    return fast
+
+
+@pytest.mark.parametrize("m,chunk", [(3, None), (5, 2)])  # m = number of tokens, and a chunk not dividing m
+def test_token_gram_matches_column_gram_and_dense_oracle(m: int, chunk) -> None:
+    model, x = _make(m=m)
+    op = _operator(model, x, input_chunk=chunk)
+    y = _target(op)
+    fast = _token_vs_columns(op, y)
+    oracle = _closed_form_oracle(_dense_jacobian(op), y, 0.05, op.num_examples)
+    torch.testing.assert_close(op.layout.flatten(fast.solve(0.05).delta), oracle, rtol=1e-7, atol=1e-10)
+
+
+def test_token_gram_sequence_first_bias_and_layer_groups() -> None:
+    torch.manual_seed(0)
+    model = _SeqFirstMLP().double().eval()
+    x = torch.randn(3, 3, 5, dtype=torch.float64)
+    for names in (["first.weight", "first.bias", "last.weight"], ["first.bias", "last.weight", "last.bias"]):
+        op = cfd.MaskedJacobian(model, x, names, output_fn=F.normalize, input_chunk=2)
+        y = _target(op)
+        _token_vs_columns(op, y)
+        # a tiny factor budget forces one layer per sweep
+        _token_vs_columns(op, y, gram_factor_memory_gb=(3 * 3 * (4 * 7 + 7) * 8 + 1) / 2**30)
+
+
+def test_token_gram_uses_the_private_anchor() -> None:
+    model, x = _make(m=2)
+    op = _operator(model, x)
+    y = _target(op)
+    before = cfd.ClosedFormDistiller(op, y, solver="dual", compute_dtype="float64").build_gram()
+    with torch.no_grad():
+        dict(model.named_parameters())[op.layout.names[0]].add_(1)
+    after = cfd.ClosedFormDistiller(op, y, solver="dual", compute_dtype="float64").build_gram()
+    torch.testing.assert_close(before, after)
+
+
+def test_token_gram_falls_back_or_raises_when_unsupported() -> None:
+    model, x = _make(m=2)
+    op = cfd.MaskedJacobian(model, x, ["proj"], output_fn=F.normalize)
+    y = _target(op)
+    auto = cfd.fit_closed_form(op, y, gamma=0.1, solver="dual", compute_dtype="float64")
+    assert auto.info["gram_method"] == "columns"
+    with pytest.raises(cfd.TokenGramUnsupported):
+        cfd.fit_closed_form(op, y, gamma=0.1, solver="dual", gram_method="tokens")
+    with pytest.raises(ValueError, match="gram_method='tokens'"):
+        cfd.ClosedFormDistiller(op, y, solver="primal", gram_method="tokens")
+
+
+# --------------------- dual_projected (output-space projections) ----------------
+
+
+def _projected_oracle(op, y, s, gamma):
+    """TEST-ONLY: explicit J and block-diagonal S. Returns (K_r, delta)."""
+    jac = _dense_jacobian(op)
+    block = torch.block_diag(*s)
+    jr = block.T @ jac
+    gram = jr @ jr.T
+    alpha = torch.linalg.solve(
+        gram + op.num_examples * gamma * torch.eye(gram.shape[0], dtype=gram.dtype), block.T @ y.reshape(-1)
+    )
+    return gram, jr.T @ alpha
+
+
+def _projected(op, y, k, **kw):
+    return cfd.ClosedFormDistiller(op, y, solver="dual_projected", compute_dtype="float64", projection_dim=k, **kw)
+
+
+@pytest.mark.parametrize("kind", cfd.PROJECTION_TYPES)
+def test_output_projections_are_scaled_orthonormal_seeded_and_per_example(kind) -> None:
+    s = cfd.output_projections(3, 6, 2, projection_type=kind, seed=4)
+    assert s.shape == (3, 6, 2)
+    for block in s:
+        torch.testing.assert_close(block.T @ block, 3.0 * torch.eye(2, dtype=torch.float64), atol=1e-12, rtol=1e-12)
+    assert torch.equal(s, cfd.output_projections(3, 6, 2, projection_type=kind, seed=4))
+    assert not torch.equal(s, cfd.output_projections(3, 6, 2, projection_type=kind, seed=5))
+    assert not torch.equal(s[0], s[1]) or kind == "coordinate"
+    if kind == "coordinate":
+        assert set(s.unique().tolist()) == {0.0, 3.0**0.5}
+
+
+@pytest.mark.parametrize("kind", cfd.PROJECTION_TYPES)
+def test_dual_projected_matches_explicit_jacobian(kind, monkeypatch) -> None:
+    model, x = _make(m=5)
+    op = _operator(model, x, input_chunk=2)  # 2 does not divide 5
+    y = _target(op)
+    monkeypatch.setattr(cfd, "_gram_columns", lambda *a, **k: pytest.fail("the full Gram must not be built"))
+    distiller = _projected(op, y, 3, projection_type=kind, projection_seed=7)
+    s = cfd.output_projections(5, op.output_dim, 3, projection_type=kind, seed=7)
+    for gamma in (0.05, 0.7):
+        gram, delta = _projected_oracle(op, y, s, gamma)
+        result = distiller.solve(gamma)
+        torch.testing.assert_close(distiller.build_gram(), gram, atol=1e-11, rtol=1e-9)
+        torch.testing.assert_close(op.layout.flatten(result.delta), delta, atol=1e-10, rtol=1e-8)
+    assert result.info["approximate"] and result.info["projection_dim"] == 3
+    assert result.info["projection_type"] == kind and result.info["projection_seed"] == 7
+    assert result.info["gram_check_rel_error"] < 1e-10
+
+
+@pytest.mark.parametrize("kind", cfd.PROJECTION_TYPES)
+def test_dual_projected_with_full_rank_is_the_exact_dual(kind) -> None:
+    model, x = _make(m=3)
+    op = _operator(model, x)
+    y = _target(op)
+    exact = cfd.fit_closed_form(op, y, gamma=0.02, solver="dual", compute_dtype="float64")
+    full = _projected(op, y, op.output_dim, projection_type=kind).solve(0.02)
+    torch.testing.assert_close(op.layout.flatten(full.delta), op.layout.flatten(exact.delta), atol=1e-10, rtol=1e-8)
+    assert not full.info["approximate"]
+
+
+def test_dual_projected_uses_k_backwards_per_chunk_and_one_assembly(monkeypatch) -> None:
+    torch.manual_seed(0)
+    model = _SeqFirstMLP().double().eval()
+    x = torch.randn(5, 3, 5, dtype=torch.float64)
+    op = cfd.MaskedJacobian(model, x, ["first.weight", "last.weight", "last.bias"], output_fn=F.normalize, input_chunk=2)
+    y = _target(op)
+    calls = []
+    original = torch.autograd.grad
+    def counting(*args, **kwargs):  # torch.func.vjp also goes through autograd.grad: count the assembly only
+        if sys._getframe(1).f_code.co_name == "_token_dual_gram":
+            calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(torch.autograd, "grad", counting)
+    distiller = _projected(op, y, 2)
+    distiller.solve(0.1)
+    distiller.solve(0.01)
+    assert len(calls) == 2 * 3  # k backwards x 3 chunks, one layer group, one assembly for both gammas
+    monkeypatch.undo()
+    _, delta = _projected_oracle(op, y, cfd.output_projections(5, op.output_dim, 2), 0.01)
+    torch.testing.assert_close(op.layout.flatten(distiller.solve(0.01).delta), delta, atol=1e-10, rtol=1e-8)
+    unchunked = cfd.MaskedJacobian(model, x, list(op.layout.names), output_fn=F.normalize)
+    torch.testing.assert_close(_projected(unchunked, y, 2).build_gram(), distiller.build_gram())
+
+
+def test_dual_projected_guards() -> None:
+    model, x = _make(m=2)
+    op = _operator(model, x)
+    y = _target(op)
+    for bad in (None, 0, op.output_dim + 1, True, 1.5):
+        with pytest.raises(ValueError, match="projection_dim"):
+            cfd.ClosedFormDistiller(op, y, solver="dual_projected", projection_dim=bad)
+    with pytest.raises(ValueError, match="require solver='dual_projected'"):
+        cfd.ClosedFormDistiller(op, y, solver="dual", projection_dim=2)
+    with pytest.raises(ValueError, match="projection_type"):
+        cfd.ClosedFormDistiller(op, y, solver="dual_projected", projection_dim=2, projection_type="rademacher")
+    with pytest.raises(ValueError, match="gram_workers"):
+        cfd.ClosedFormDistiller(op, y, solver="dual_projected", projection_dim=2, gram_workers=2)
+    with pytest.raises(ValueError, match="gamma"):
+        _projected(op, y, 2).solve(0.0)
+    unsupported = cfd.MaskedJacobian(model, x, ["proj"], output_fn=F.normalize)
+    with pytest.raises(cfd.TokenGramUnsupported):
+        _projected(unsupported, _target(unsupported), 2).solve(0.1)
+    assert cfd.fit_closed_form(op, y, gamma=0.1).info["solver"] != "dual_projected"
